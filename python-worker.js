@@ -30,7 +30,7 @@ _last_progress = 0
 def report_progress(progress):
     global _last_progress
     now = time.monotonic()
-    if now - _last_progress >= 0.2:
+    if now - _last_progress >= 0.2 or progress.get('stage') == 'feasible':
         postMessage(json.dumps({'type':'progress', **progress}))
         _last_progress = now
 _result = plan_request(json.loads(request_json), on_progress=report_progress)

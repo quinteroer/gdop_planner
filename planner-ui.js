@@ -9,6 +9,7 @@
   });
   terrainView.setEnabled(true);
   new OrbitRecorder({view:terrainView,getScene:()=>viewMode==='3d'?terrainView.scene:null});
+  const searchPlayback=new SearchPlayback(()=>draw());
   const defaults={minViews:4,minAngle:10,maxGeometry:10,blurPixels:.5,minSpeed:.3};
   let site=null,image=null,plan=null,boundary=null,exclusions=[],draft=[],transform=null,running=false,searchReport=null;
   const number=id=>$(id).value.trim()===''?NaN:Number($(id).value);
@@ -54,6 +55,7 @@
   function setStatus(text,error=false){$('optimizationStatus').textContent=text;$('optimizationStatus').classList.toggle('error',error);}
   function badge(text,kind=''){$('planBadge').textContent=text;$('planBadge').className='plan-badge '+kind;}
   function invalidate(message='Requirements changed. Find a new plan.'){
+    searchPlayback.reset();
     plan=null;searchReport=null;badge('Not optimized');setStatus(message);renderResults();draw();
   }
   function selectSite(){
@@ -82,6 +84,7 @@
     if(draft.length){setStatus('Finish or cancel your boundary drawing before optimizing.',true);return;}
     const controls=[...form.querySelectorAll('input,select,button')],disabled=controls.map(c=>c.disabled);
     running=true;controls.forEach(c=>c.disabled=true);$('exportFlight').disabled=true;$('exportGcps').disabled=true;
+    searchPlayback.reset();setViewMode('3d');$('mapEmpty').hidden=true;
     $('optimizeMission').firstElementChild.textContent='Finding your plan…';badge('Searching','busy');setStatus('Starting Python geometric route search…');$('cancelSearch').hidden=false;$('cancelSearch').disabled=false;
     const progress=$('searchProgress');progress.hidden=false;progress.removeAttribute('value');
     await new Promise(r=>setTimeout(r,30));
@@ -98,6 +101,7 @@
         surfaceGrid:site?.surfaceGrid||null,
         terrainGrid:site?{gridSize:site.gridSize,elevations:site.elevations}:null};
       const result=await PythonPlanner.solve(request,message=>{
+        searchPlayback.add(message);
         if(message.type==='status')setStatus(message.message);
         else setStatus(`Checking geometric route ${message.evaluated_routes} at ${message.altitude_m} m…`);
       });
@@ -117,7 +121,7 @@
   }
   function renderResults(){
     $('exportFlight').disabled=!plan;$('exportGcps').disabled=!plan;$('planDetails').hidden=!plan;
-    $('mapEmpty').hidden=!!plan||draft.length>0;
+    $('mapEmpty').hidden=!!plan||draft.length>0||running;
     if(!plan){
       ['resultTime','resultPhotos','resultHeight','resultGcps'].forEach(id=>$(id).textContent='—');
       $('resultPhotoDetail').textContent='Planned capture positions';$('resultGcpDetail').textContent='Selected by GDOP';
@@ -166,7 +170,7 @@
       transform=null;
       const {width,height}=dimensions();
       if(Number.isFinite(width)&&Number.isFinite(height)&&width>0&&height>0)
-        terrainView.render({site,width,height,image,plan,boundary,exclusions,terrainAt,surfaceAt,placementAllowed,
+        terrainView.render({site,width,height,image,plan,boundary,exclusions,terrainAt,surfaceAt,placementAllowed,searchFrame:searchPlayback.frame,
           showGdop:$('showGdop').checked,showPlacement:$('showPlacement').checked,
           showCoverage:$('showCoverage').checked,showMidpoints:$('showMidpoints').checked});
       else{ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,canvas.width,canvas.height);terrainView.surfaceRenderer.canvas.hidden=true;}

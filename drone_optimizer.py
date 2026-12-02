@@ -112,7 +112,7 @@ def _photos(path, spacing):
     return photos
 
 
-def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None, occlusion_tolerance=.05):
+def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None, occlusion_tolerance=.05, include_geometry=False):
     width_per_height = camera['sensor_width_mm'] / camera['focal_length_mm']
     height_per_height = camera['sensor_height_mm'] / camera['focal_length_mm']
     radians = math.radians(camera['heading_deg'])
@@ -181,6 +181,9 @@ def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None, o
                 break
         records.append({'gdop': gdop(point, visible), 'views': len(visible),
                         'view_spread_deg': math.degrees(math.acos(max(-1, min(1, min_dot))))})
+        if include_geometry:
+            records[-1]['cameras'] = visible
+            records[-1]['matrix'] = [[sum(u[i]*u[j] for u in directions) for j in range(3)] for i in range(3)]
         if requirements is not None:
             views, spread, limit = requirements
             record = records[-1]
@@ -454,7 +457,8 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             altitude_evaluations += 1
             if on_progress is not None:
                 on_progress({'evaluated_routes':evaluated, 'altitude_m':altitude,
-                             'best_distance_m':best['distance_m'] if best else None})
+                             'best_distance_m':best['distance_m'] if best else None,
+                             'stage':'trial', 'path':[(x,y,elevation) for x,y in nodes]})
             expanded = [nodes[0]] if nodes else []
             for a,b in zip(nodes,nodes[1:]):
                 link = connection(tuple(a),tuple(b))
@@ -497,6 +501,19 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
                 if max(distances) > max_gcp_distance:
                     continue
                 distance = sum(_distance(a,b) for a,b in zip(path,path[1:]))
+                if on_progress is not None:
+                    target = points[indices[0]]
+                    geometry = _analyze([target],photos,cam,surface_at or terrain_at,path_step,
+                                        occlusion_tolerance=.5 if surface_at else .05,
+                                        include_geometry=True)[0]
+                    on_progress({'evaluated_routes':evaluated, 'altitude_m':altitude,
+                                 'stage':'feasible', 'path':[(x,y,elevation) for x,y in path],
+                                 'gcps':[points[i] for i in indices],
+                                 'candidates':[{'point':p,'gdop':r['gdop'] if math.isfinite(r['gdop']) else None,
+                                                'eligible':ok} for p,r,ok in zip(points,gcp_analysis,eligible)],
+                                 'target':target, 'cameras':geometry.get('cameras',[]),
+                                 'matrix':geometry.get('matrix'), 'gdop':geometry['gdop'] if math.isfinite(geometry['gdop']) else None,
+                                 'distance_m':distance})
                 return dict(path=[(x,y,elevation) for x,y in path],cams=photos,
                             gcps=[points[i] for i in indices],gcp_indices=indices,
                             gcp_count=count,mean_gdop=sum(gcp_analysis[i]['gdop'] for i in indices)/count,

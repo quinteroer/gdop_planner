@@ -101,6 +101,9 @@
       if(scene.plan)for(const point of [...scene.plan.path.map(p=>p.position),...scene.plan.gcps.points]){
         point.forEach((v,i)=>{low[i]=Math.min(low[i],v);high[i]=Math.max(high[i],v);});
       }
+      if(scene.searchFrame)for(const point of [...(scene.searchFrame.path||[]),...(scene.searchFrame.gcps||[])]){
+        point.forEach((v,i)=>{low[i]=Math.min(low[i],v);high[i]=Math.max(high[i],v);});
+      }
       const center=low.map((v,i)=>(v+high[i])/2);
       const radius=Math.max(1,Math.hypot(high[0]-low[0],high[1]-low[1],(high[2]-low[2])*this.exaggeration)/2);
       if(!meshReady){this.surfaceRenderer.canvas.hidden=true;ctx.fillStyle='#152938';ctx.fillRect(0,0,w,h);}
@@ -192,6 +195,7 @@
           ctx.font='600 11px Segoe UI, sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillStyle='#3b341f';ctx.fillText(i+1,q.x,q.y+.5);
         });
       }
+      if(scene.searchFrame)SearchPlayback.draw(ctx,project,line,scene.searchFrame);
       // Screen-space compass follows the actual world-axis directions.
       const origin=[w-65,h-55];
       for(const [delta,label,color] of [[[1,0,0],'E','#f1b4a9'],[[0,1,0],'N','#b5e5bd'],[[0,0,1],'Z','#a5d8ff']]){

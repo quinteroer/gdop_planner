@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Flight & GCP Planner</title><link rel="stylesheet" href="planner.css">
-  <script defer src="sites.js"></script><script defer src="optimizer.js"></script><script defer src="capture-planning.js"></script><script defer src="app-model.js"></script><script defer src="gcp-network.js"></script><script defer src="python-planner.js"></script><script defer src="gdop-heatmap.js"></script><script defer src="mesh-surface.js"></script><script defer src="terrain-view.js"></script><script defer src="orbit-recorder.js"></script><script defer src="planner-ui.js"></script>
+  <script defer src="sites.js"></script><script defer src="optimizer.js"></script><script defer src="capture-planning.js"></script><script defer src="app-model.js"></script><script defer src="gcp-network.js"></script><script defer src="python-planner.js"></script><script defer src="gdop-heatmap.js"></script><script defer src="mesh-surface.js"></script><script defer src="terrain-view.js"></script><script defer src="orbit-recorder.js"></script><script defer src="search-playback.js"></script><script defer src="planner-ui.js"></script>
 </head>
 <body>
   <header class="app-header">
@@ -63,7 +63,16 @@
           <label for="verticalScale">Vertical scale <select id="verticalScale"><option value="1">1× true scale</option><option value="2">2×</option><option value="5">5×</option></select></label>
         </div>
         <div class="orbit-controls"><label for="orbitDuration">Orbit length <select id="orbitDuration"><option value="15">15 seconds</option><option value="30">30 seconds</option><option value="60" selected>60 seconds</option></select></label><button id="recordOrbit" type="button" class="secondary">Record orbit � 1080p MP4</button><button id="cancelOrbit" type="button" class="text-button" hidden>Cancel recording</button><span id="orbitStatus" role="status" aria-live="polite"></span></div>
-        <p id="surfaceStatus" class="terrain-info" role="status" aria-live="polite"></p>
+        <section class="search-playback" aria-label="Search animation">
+<label><input id="searchOverlay" type="checkbox" checked> Show search geometry</label>
+<label><input id="searchLive" type="checkbox" checked> Follow live search</label>
+<button id="searchReplay" type="button" class="secondary" disabled>Replay calculations</button>
+<button id="searchPause" type="button" class="text-button">Pause replay</button>
+<label>Step duration <select id="searchPace"><option value="250">0.25 seconds</option><option value="1000" selected>1 second</option><option value="2000">2 seconds</option><option value="3000">3 seconds</option></select></label>
+<label>Search step <input id="searchTimeline" type="range" min="0" max="0" value="0" disabled></label>
+<pre id="searchMath">Run Find best plan to watch route trials and GCP geometry.</pre>
+</section>
+<p id="surfaceStatus" class="terrain-info" role="status" aria-live="polite"></p>
         <p id="terrainInfo" class="terrain-info"></p>
         <div class="map-frame"><canvas id="mapCanvas" tabindex="0" aria-label="3D terrain, flight path and GCPs. Drag to orbit, scroll to zoom, Shift-drag to pan. Arrow keys rotate, plus and minus zoom, zero resets."></canvas><div id="mapEmpty" class="map-empty">Your flight path and GCP layout will appear here.</div><div class="north-marker" aria-hidden="true">↑<br>N</div></div>
         <p id="viewInstructions" class="view-instructions">Drag to orbit · Scroll or pinch to zoom · Shift-drag or two fingers to pan</p>

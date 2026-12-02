@@ -30,3 +30,8 @@ label{font-size:12px;font-weight:550;display:flex;justify-content:space-between;
 .gdop-legend{margin:0;padding:0 20px 12px;font-size:11px;line-height:1.5;color:var(--muted)}
 
 .orbit-controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 20px}.orbit-controls label{display:flex;align-items:center;gap:8px;margin:0}.orbit-controls select{width:auto}.orbit-controls [role="status"]{font-size:13px;color:#536675}.orbit-preview{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#152938;z-index:5;pointer-events:none}
+
+.search-playback{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px;border:1px solid #35566a;border-radius:10px;margin:10px 0}
+.search-playback label{display:flex;align-items:center;gap:6px;margin:0}
+.search-playback input[type=checkbox]{width:auto}
+.search-playback pre{flex-basis:100%;white-space:pre-wrap;overflow-wrap:anywhere;margin:0;padding:10px;background:#132937;color:#cff4ed;border-radius:6px;font-size:12px}
