@@ -105,6 +105,8 @@
         if(message.type==='status')setStatus(message.message);
         else setStatus(`Checking geometric route ${message.evaluated_routes} at ${message.altitude_m} m…`);
       });
+      if(!searchPlayback.frames.length)for(const frame of result.search_trace||[])searchPlayback.add(frame);
+      if(!searchPlayback.frames.length)$('searchMath').textContent='No search snapshots received. Reload this page with Ctrl+Shift+R, then run Find best plan again. If this persists, check the search status for failed constraints.';
       if(!result.plan){
         badge(plan?'Previous plan retained':'No plan found');
         setStatus(`No plan met all requirements in this search.${plan?' Your previous plan is retained.':''} Try a larger pixel size, a wider height range, or smaller GCP spacing. Open-ground and visibility limits can also reduce available targets.${$('terrainSight').checked?' Terrain visibility also rejects paths through missing terrain data.':''}`,true);

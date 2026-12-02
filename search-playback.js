@@ -16,7 +16,7 @@
       if(!frame.stage)return;
       // Keep recent search history bounded, including the most recent accepted layout.
       if(this.frames.length>=240){this.frames.shift();this.index=Math.max(-1,this.index-1);}
-      this.frames.push(frame);if(this.live)this.index=this.frames.length-1;this.update();
+      this.frames.push(frame);if(this.live||this.index<0)this.index=this.frames.length-1;this.update();
     }
     pause(){clearTimeout(this.timer);this.timer=null;}
     play(){

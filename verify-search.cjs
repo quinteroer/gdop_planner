@@ -39,6 +39,12 @@ const assert=require('node:assert/strict');
     await page.click('#searchOverlay');await page.click('#view2d');await page.click('#view3d');
     await page.selectOption('#surveySelect','');
     assert.equal(await page.locator('#searchReplay').isDisabled(),true);
+    await page.evaluate(()=>{
+      PythonPlanner.solve=async()=>({plan:null,search_trace:[{stage:'trial',evaluated_routes:1,altitude_m:40,path:[[0,0,40],[40,40,40]]}]});
+    });
+    await page.click('#optimizeMission');
+    await page.waitForFunction(()=>document.querySelector('#searchMath').textContent.includes('Step 1/1'));
+    assert.equal(await page.locator('#searchReplay').isDisabled(),false);
     assert.deepEqual(errors,[]);
     console.log('Search UI: initialization, live events, 3D overlay, math panel, scrub, replay, view switching and reset passed.');
   }finally{await browser?.close();}
