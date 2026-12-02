@@ -77,6 +77,14 @@ Flight CSVs include both route samples and actual photo locations. `capture_phot
 
 Distance to control and GDOP are planning metrics. Validate mapping accuracy with independent checkpoints. The sampled terrain model does not include trees, buildings, wind, launch/landing, acceleration, or battery stops.
 
+## Record a model orbit
+
+In 3D terrain, choose an orbit length (15, 30 or 60 seconds) and select **Record orbit · 1080p MP4**. The recording renders at 1920 × 1080 with a target of 30 fps and 12 Mbps, independently of the display size. It makes one full revolution at the current tilt and zoom, centers the model, and includes visible GCP, route and heatmap overlays. A preview appears over the map during recording; the original camera is preserved. Encoding and frame rate depend on the device.
+
+Keep the tab visible until the MP4 downloads. **Cancel recording** discards the recording; hiding the tab also cancels it. Browsers without native MP4 encoding show an explanatory message rather than exporting a renamed WebM. No microphone or screen-capture permissions are required. Serve the app through localhost or HTTPS as usual.
+
+Verification: `node orbit-recorder.test.cjs` checks lifecycle behavior with mocked browser APIs. `node verify-orbit.cjs` performs a real 15-second browser capture and cancellation test using the local Playwright setup; a local server on port 8033 is required.
+
 ## Files
 
 - `drone_optimizer.py` is the standalone Python implementation.

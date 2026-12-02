@@ -28,3 +28,5 @@ label{font-size:12px;font-weight:550;display:flex;justify-content:space-between;
 #mapCanvas{position:relative;z-index:1}.map-empty,.north-marker{z-index:2}
 
 .gdop-legend{margin:0;padding:0 20px 12px;font-size:11px;line-height:1.5;color:var(--muted)}
+
+.orbit-controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 20px}.orbit-controls label{display:flex;align-items:center;gap:8px;margin:0}.orbit-controls select{width:auto}.orbit-controls [role="status"]{font-size:13px;color:#536675}.orbit-preview{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#152938;z-index:5;pointer-events:none}

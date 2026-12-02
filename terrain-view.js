@@ -80,11 +80,11 @@
       const z=this.groundPoints.map(p=>p[2]);
       this.zMin=Math.min(...z);this.zMax=Math.max(...z);
     }
-    render(scene){
+    render(scene,viewport=null){
       this.scene=scene;this.prepare(scene);
-      const ctx=this.ctx,box=this.canvas.getBoundingClientRect(),w=box.width,h=box.height;
+      const ctx=this.ctx,box=viewport||this.canvas.getBoundingClientRect(),w=box.width,h=box.height;
       if(!w||!h||!(scene.width>0&&scene.height>0))return;
-      const dpr=window.devicePixelRatio||1;
+      const dpr=viewport?1:(window.devicePixelRatio||1);
       this.canvas.width=Math.round(w*dpr);this.canvas.height=Math.round(h*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);
       const requested=this.model==='mesh'&&scene.site?.sceneMesh;
       const record=requested?this.surfaceRenderer.state(scene.site.sceneMesh):null;

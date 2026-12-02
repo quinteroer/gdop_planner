@@ -8,6 +8,7 @@
     if(!orbitFrame)orbitFrame=requestAnimationFrame(()=>{orbitFrame=0;draw();});
   });
   terrainView.setEnabled(true);
+  new OrbitRecorder({view:terrainView,getScene:()=>viewMode==='3d'?terrainView.scene:null});
   const defaults={minViews:4,minAngle:10,maxGeometry:10,blurPixels:.5,minSpeed:.3};
   let site=null,image=null,plan=null,boundary=null,exclusions=[],draft=[],transform=null,running=false,searchReport=null;
   const number=id=>$(id).value.trim()===''?NaN:Number($(id).value);
