@@ -80,6 +80,8 @@
     $('terrainInfo').textContent=site
       ?`DTM ground elevations ${Math.min(...elevations).toFixed(1)} to ${Math.max(...elevations).toFixed(1)} m · ${site.verticalDatum} · ${site.gridSize} × ${site.gridSize} sampled grid. Gaps indicate missing terrain.`
       :'Custom area uses flat ground at 0 m.';
+    const recovery=site?.surfaceGrid?.gapFill;
+    if(recovery)$('terrainInfo').textContent+=` Spring Run DSM repair filled ${recovery.ground_evaluation_cells_filled} survey cells. ${recovery.ground_surface_no_data_after} still have missing surface data.`;
     $('surveyInfo').textContent=Number.isFinite(width)&&Number.isFinite(height)?`${width.toFixed(0)} × ${height.toFixed(0)} m${site?' · terrain loaded':''}`:'Enter the site dimensions.';
   }
   async function optimize(event){
@@ -99,6 +101,7 @@
         gcpMode:$('gcpMode').value,minGcps:number('minGcps'),
         maxGcpDistance:$('gcpMode').value==='optimize'&&$('maxGcpDistance').value.trim()?number('maxGcpDistance'):null,
         turnRadius:number('turnRadius'),searchBudget:number('searchBudget'),
+        obliquePass:$('obliquePass').checked,
         comparison:{refine:$('comparisonRefine').checked,monte_carlo:$('comparisonMonteCarlo').checked,
           sensitivity:$('comparisonSensitivity').checked},
         checkTerrain:$('terrainSight').checked,
@@ -158,10 +161,35 @@
     const cm=value=>value==null?'—':`${(value*100).toFixed(1)} cm`;
     const winner=data.winner?`${methodNames[data.winner]} ranked first.`:'No method met the comparison placement constraints.';
     $('comparisonSummary').textContent=`${winner} ${data.eligible_count} eligible cells. ${percent(data.observable_fraction)} of cells have usable triangulation geometry. Control radius is ${radius.toFixed(1)} m. Predicted 1-sigma targets are ${cm(h)} horizontal and ${cm(v)} vertical. Shared analysis took ${data.geometry_runtime_s.toFixed(2)} s.`;
+    const reasons={surface_no_data:'missing surface data',ground_under_surface:'ground below the modeled surface',
+      blocked_sightlines:'blocked or unknown sightlines',no_usable_footprint:'outside usable photo footprints',
+      too_few_usable_views:'too few usable views',weak_camera_geometry:'weak camera geometry'};
+    const gaps=Object.entries(data.unobservable_reasons||{}).sort((a,b)=>b[1]-a[1]);
+    const explanation=gaps.map(([reason,n])=>`${n.toLocaleString()} ${reasons[reason]}`).join(' · ');
+    const estimates=data.observable_fraction<.95?' P95 is unavailable when fewer than 95% of cells have estimates.':'';
+    $('observationSummary').textContent=explanation?`Observation gaps · ${explanation}.${estimates}`:'';
+    const flight=searchReport.flight_geometry;
+    $('flightGeometrySummary').hidden=!flight;
+    if(flight){
+      const strategy={baseline:'the baseline route',single_grid:'a single grid',crosshatch:'a crosshatch',
+        sparse_crosshatch:'a sparse crosshatch'};
+      const baseline=flight.finalists[0];
+      $('flightGeometrySummary').textContent=`Flight search selected ${strategy[flight.selected_strategy]} from ${flight.screened_candidates} options. Observable cells changed from ${percent(baseline.observable_fraction)} to ${percent(data.observable_fraction)}.`;
+    }
+    const oblique=searchReport.oblique_pass,selected=oblique?.selected;
+    const preciseCm=value=>value==null?'unavailable':`${(value*100).toFixed(2)} cm`;
+    $('obliqueSummary').hidden=!oblique;
+    if(oblique){
+      $('obliqueSummary').textContent=selected
+        ?`Oblique pass · ${selected.side} strip at ${selected.tilt_from_nadir_deg}° from nadir. Adds ${selected.added_time_s.toFixed(0)} s and ${selected.added_photos} photos. Fixed-control target coverage ${percent(oblique.baseline.target_fraction)} to ${percent(selected.target_fraction)}. Mean predicted vertical uncertainty on common observable cells ${preciseCm(oblique.baseline.vertical_mean_m)} to ${preciseCm(selected.vertical_mean_m)}. Accuracy gain ${selected.accuracy_gain_per_s.toExponential(2)} normalized loss per added second.`
+        :oblique.candidates.some(candidate=>candidate.status==='compared')
+          ?'Oblique pass · The original flight was retained. No scored strip improved predicted accuracy.'
+          :'Oblique pass · The original flight was retained. No candidate satisfied the terrain, connection, and capture constraints.';
+    }
     $('comparisonRows').replaceChildren(...[...data.ranking,...Object.keys(data.methods).filter(id=>!data.ranking.includes(id))].map(id=>{
       const entry=data.methods[id],m=entry.metrics||{},row=document.createElement('tr');
       for(const value of [entry.rank??'—',methodNames[id],m.coverage_fraction==null?entry.reason:percent(m.coverage_fraction),
-        percent(m.target_fraction),cm(m.horizontal_p95_m),cm(m.vertical_p95_m),`${entry.runtime_s.toFixed(3)} s`]){
+        percent(data.observable_fraction),percent(m.target_fraction),cm(m.horizontal_p95_m),cm(m.vertical_p95_m),`${entry.runtime_s.toFixed(3)} s`]){
         const td=document.createElement('td');td.textContent=value;row.append(td);
       }
       return row;
@@ -296,13 +324,13 @@
   function exportCsv(rows,name){download(rows.join('\n'),name+'.csv','text/csv');}
   $('exportComparison').addEventListener('click',()=>{
     if(!plan?.comparison)return;
-    download(JSON.stringify({coordinates:coordinates(),points:plan.points,comparison:plan.comparison}),
+    download(JSON.stringify({coordinates:coordinates(),points:plan.points,comparison:plan.comparison,oblique_pass:plan.diagnostics.oblique_pass}),
       'gcp-comparison.json','application/json');
   });
   $('exportComparisonCells').addEventListener('click',()=>{
     if(!plan?.comparison)return;
     const {origin_m:[x,y]}=coordinates(),c=plan.comparison;
-    const shared=['weighted_gdop','visible_views','occluded_views','marker_views','gsd_m','slope_deg','eligible'];
+    const shared=['weighted_gdop','visible_views','occluded_views','marker_views','gsd_m','slope_deg','eligible','observable','unobservable_reason'];
     const fields=['nearest_gcp_m','horizontal_sigma_m','vertical_sigma_m','within_targets','control_covered'];
     const rows=[['method','x_m','y_m','z_m',...shared,'selected',...fields].join(',')];
     for(const [id,entry] of Object.entries(c.methods)){
@@ -317,9 +345,9 @@
     plan.gcps.points.forEach((p,i)=>rows.push(['GCP'+(i+1),(p[0]+(site?.west||0)).toFixed(3),(p[1]+(site?.south||0)).toFixed(3),p[2].toFixed(3),plan.gcps.values[i].toFixed(6),site?.crs||'local',site?.verticalDatum||'local'].join(',')));exportCsv(rows,'gcps');
   });
   $('exportFlight').addEventListener('click',()=>{
-    if(!plan)return;const rows=['waypoint_id,capture_photo,easting_m,northing_m,camera_elevation_m,crs,vertical_datum,elapsed_estimate_s,footprint_heading_deg,tilt_from_nadir_deg,speed_mps,photo_interval_s'];let elapsed=0;
-    plan.path.forEach((p,i)=>{const c=p.position;if(i){const prev=plan.path[i-1].position;elapsed+=Math.hypot(c[0]-prev[0],c[1]-prev[1])/plan.route.speed;}
-      rows.push([i+1,p.capture,(c[0]+(site?.west||0)).toFixed(3),(c[1]+(site?.south||0)).toFixed(3),c[2].toFixed(3),site?.crs||'local',site?.verticalDatum||'local',elapsed.toFixed(3),heading(plan.route.axis),0,plan.route.speed.toFixed(3),plan.route.interval].join(','));});exportCsv(rows,'flight');
+    if(!plan)return;const rows=['waypoint_id,capture_photo,easting_m,northing_m,camera_elevation_m,crs,vertical_datum,elapsed_estimate_s,footprint_heading_deg,tilt_from_nadir_deg,speed_mps,photo_interval_s'];
+    plan.path.forEach((p,i)=>{const c=p.position,elapsed=p.distance/plan.route.speed;
+      rows.push([i+1,p.capture,(c[0]+(site?.west||0)).toFixed(3),(c[1]+(site?.south||0)).toFixed(3),c[2].toFixed(3),site?.crs||'local',site?.verticalDatum||'local',elapsed.toFixed(3),p.heading??heading(plan.route.axis),p.tilt??0,plan.route.speed.toFixed(3),plan.route.interval].join(','));});exportCsv(rows,'flight');
   });
   $('view3d').addEventListener('click',()=>setViewMode('3d'));
   $('view2d').addEventListener('click',()=>setViewMode('2d'));

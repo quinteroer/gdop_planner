@@ -11,7 +11,7 @@
     if(pending)return Promise.reject(Error('A search is already running.'));
     return new Promise((resolve,reject)=>{
       pending={resolve,reject,onProgress};
-      try {worker??=new Worker('python-worker.js?v=gdop-v2');}
+      try {worker??=new Worker('python-worker.js?v=gdop-v2-surface');}
       catch(error){pending=null;reject(error);return;}
       worker.onmessage=({data})=>{
         if(!pending)return;
@@ -31,7 +31,17 @@
       if(i)distance+=Math.hypot(position[0]-p.path[i-1][0],position[1]-p.path[i-1][1]);
       return {position,capture:false,distance};
     });
-    p.cams.forEach((position,i)=>path.push({position,capture:true,distance:i*p.capture_spacing_m}));
+    const strip=p.oblique_strip;
+    if(strip)for(const point of path){
+      if(point.distance>=strip.start_m-1e-7&&point.distance<=strip.end_m+1e-7){
+        point.heading=strip.heading_deg;point.tilt=strip.tilt_deg;
+      }
+    }
+    p.cams.forEach((position,i)=>{
+      const pose=p.capture_poses?.[i];
+      path.push({position,capture:true,distance:p.capture_distances_m?.[i]??i*p.capture_spacing_m,
+        heading:pose?.[3],tilt:pose?.[4]});
+    });
     path.sort((a,b)=>a.distance-b.distance || Number(a.capture)-Number(b.capture));
     const merged=[];
     for(const point of path){
