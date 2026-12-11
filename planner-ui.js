@@ -12,6 +12,10 @@
   const searchPlayback=new SearchPlayback(()=>draw());
   const defaults={minViews:4,minAngle:10,maxGeometry:10,blurPixels:.5,minSpeed:.3};
   let site=null,image=null,plan=null,boundary=null,exclusions=[],draft=[],transform=null,running=false,searchReport=null;
+  const methodNames={legacy:'Flight-search baseline',greedy:'Legacy greedy',grid:'Regular grid',
+    k_medoids:'K-medoids',cvt:'Constrained CVT',edge_k_medoids:'Edge K-medoids',edge_cvt:'Edge CVT'};
+  const coordinates=()=>({origin_m:[site?.west??0,site?.south??0],crs:site?.crs??'local',
+    vertical_datum:site?.verticalDatum??'local'});
   const number=id=>$(id).value.trim()===''?NaN:Number($(id).value);
   const dimensions=()=>({width:site?.width??number('siteWidth'),height:site?.height??number('siteHeight')});
   const ground=()=>site?.groundReference??0;
@@ -95,6 +99,8 @@
         gcpMode:$('gcpMode').value,minGcps:number('minGcps'),
         maxGcpDistance:$('gcpMode').value==='optimize'&&$('maxGcpDistance').value.trim()?number('maxGcpDistance'):null,
         turnRadius:number('turnRadius'),searchBudget:number('searchBudget'),
+        comparison:{refine:$('comparisonRefine').checked,monte_carlo:$('comparisonMonteCarlo').checked,
+          sensitivity:$('comparisonSensitivity').checked},
         checkTerrain:$('terrainSight').checked,
         avoidRaisedCover:$('avoidTrees').checked,
         placementGrid:site?.gcpPlacement?{gridSize:site.gridSize,allowed:site.gcpPlacement.allowed}:null,
@@ -112,6 +118,8 @@
         setStatus(`No plan met all requirements in this search.${plan?' Your previous plan is retained.':''} Try a larger pixel size, a wider height range, or smaller GCP spacing. Open-ground and visibility limits can also reduce available targets.${$('terrainSight').checked?' Terrain visibility also rejects paths through missing terrain data.':''}`,true);
       }else{
         plan=PythonPlanner.adapt(result,state);searchReport=result.diagnostics;badge('Plan ready','ready');
+        plan.legacyGcps=plan.gcps;plan.legacyMidpoints=plan.midpoints;
+        renderComparison();
         setStatus(`Plan found. Coverage checked; ${plan.gcps.points.length} GCPs placed.`);
       }
       renderResults();draw();
@@ -124,6 +132,7 @@
   function renderResults(){
     $('exportFlight').disabled=!plan;$('exportGcps').disabled=!plan;$('planDetails').hidden=!plan;
     $('mapEmpty').hidden=!!plan||draft.length>0||running;
+    $('comparisonPanel').hidden=!plan?.comparison;
     if(!plan){
       ['resultTime','resultPhotos','resultHeight','resultGcps'].forEach(id=>$(id).textContent='—');
       $('resultPhotoDetail').textContent='Planned capture positions';$('resultGcpDetail').textContent='Selected by GDOP';
@@ -140,6 +149,49 @@
     $('coordinateInfo').textContent=site?`${site.crs} · ${site.verticalDatum} heights. Suggested locations; survey these coordinates in the field.`:'Local coordinates in metres from the southwest corner. Suggested locations, not surveyed control.';
     $('gcpRows').replaceChildren(...g.points.map((p,i)=>{const tr=document.createElement('tr');[i+1,p[0]+(site?.west||0),p[1]+(site?.south||0),p[2]].forEach((v,j)=>{const td=document.createElement('td');td.textContent=j===0?String(v):v.toFixed(3);tr.append(td);});return tr;}));
   }
+  function renderComparison(){
+    const data=plan.comparison;if(!data)return;
+    $('comparisonMethod').replaceChildren(...['legacy',...data.ranking].map(id=>new Option(methodNames[id],id)));
+    $('comparisonMethod').value=data.winner||'legacy';
+    const {horizontal_target_m:h,vertical_target_m:v,max_distance_m:radius}=data.settings;
+    const percent=value=>value==null?'—':`${(value*100).toFixed(1)}%`;
+    const cm=value=>value==null?'—':`${(value*100).toFixed(1)} cm`;
+    const winner=data.winner?`${methodNames[data.winner]} ranked first.`:'No method met the comparison placement constraints.';
+    $('comparisonSummary').textContent=`${winner} ${data.eligible_count} eligible cells. ${percent(data.observable_fraction)} of cells have usable triangulation geometry. Control radius is ${radius.toFixed(1)} m. Predicted 1-sigma targets are ${cm(h)} horizontal and ${cm(v)} vertical. Shared analysis took ${data.geometry_runtime_s.toFixed(2)} s.`;
+    $('comparisonRows').replaceChildren(...[...data.ranking,...Object.keys(data.methods).filter(id=>!data.ranking.includes(id))].map(id=>{
+      const entry=data.methods[id],m=entry.metrics||{},row=document.createElement('tr');
+      for(const value of [entry.rank??'—',methodNames[id],m.coverage_fraction==null?entry.reason:percent(m.coverage_fraction),
+        percent(m.target_fraction),cm(m.horizontal_p95_m),cm(m.vertical_p95_m),`${entry.runtime_s.toFixed(3)} s`]){
+        const td=document.createElement('td');td.textContent=value;row.append(td);
+      }
+      return row;
+    }));
+    displayNetwork();
+  }
+  function displayNetwork(){
+    if(!plan?.comparison)return;
+    const entry=plan.comparison.methods[$('comparisonMethod').value];
+    if(entry?.status==='complete'){
+      const points=entry.indices.map(i=>plan.points[i]);
+      const values=entry.indices.map(i=>plan.comparison.cells[i].weighted_gdop);
+      plan.gcps={points,values,meanGdop:values.reduce((a,b)=>a+b,0)/values.length,
+        maxDistance:entry.metrics.max_gcp_distance_m,
+        viewCounts:entry.indices.map(i=>plan.comparison.cells[i].visible_views)};
+      plan.midpoints=points.flatMap((a,i)=>points.slice(i+1).map(b=>a.map((v,j)=>(v+b[j])/2)));
+    }else{
+      plan.gcps=plan.legacyGcps;plan.midpoints=plan.legacyMidpoints;
+    }
+    const key=$('comparisonMap').value;
+    plan.networkMaps=entry?.maps;
+    plan.heatmapLayer=key;
+    plan.heatmap=entry?.maps?.[key]?.map(v=>typeof v==='boolean'?Number(v):v)||
+      (Object.hasOwn(plan.comparison.cells[0],key)?plan.comparison.cells.map(cell=>cell[key]):null);
+    renderResults();draw();
+  }
+  $('comparisonMethod').addEventListener('change',displayNetwork);
+  $('comparisonMap').addEventListener('change',()=>{
+    $('showGdop').checked=true;displayNetwork();
+  });
   function setViewMode(mode){
     if(mode==='3d'&&$('mapTool').value!=='view'){
       draft=[];$('mapTool').value='view';updateMapTool();renderResults();
@@ -158,11 +210,13 @@
     draw();
   }
   function draw(){
-    const heatRange=GdopHeatmap.range(plan?.heatmap);
+    const heatRange=GdopHeatmap.range(plan?.heatmap,plan?.heatmapLayer);
     $('gdopLegend').hidden=!$('showGdop').checked;
-    $('gdopLegend').textContent=heatRange
-      ?`GDOP ${heatRange.min.toFixed(2)} (green, lower) to ${heatRange.max.toFixed(2)} (red, higher), logarithmic scale. Gray = blocked, unknown, or singular observation geometry. Scores use the current route.`
-      :'Run Find best plan to calculate the GDOP heatmap.';
+    const layer=$('comparisonMap'),label=layer.selectedOptions[0].textContent;
+    $('gdopLegend').textContent=layer.value==='within_targets'&&plan?.networkMaps
+      ?'Green means both accuracy targets and the control-distance limit are met. Red means at least one limit is exceeded.'
+      :heatRange?`${label} · ${heatRange.min.toPrecision(3)} to ${heatRange.max.toPrecision(3)}${layer.value.endsWith('_m')?' m':''}. ${layer.value==='visible_views'?'Green is more views.':'Green is lower.'} Gray marks missing estimates.`
+      :plan?'Select a ranked network to view its control and accuracy maps.':'Run Find best plan to calculate the heatmap.';
     const originalMesh=$('surfaceModel').value==='mesh'&&site?.sceneMesh;
     $('surfaceModel').disabled=viewMode==='2d'||!site?.sceneMesh;
     $('verticalScale').disabled=viewMode==='2d'||!!originalMesh;
@@ -208,7 +262,7 @@
     }
     if(plan&&$('showCoverage').checked){
       const size=Math.max(2,scale*Math.max(width,height)/(site?.gridSize||26)*.8);
-      plan.points.forEach((p,i)=>{const gap=plan.analysis.counts[i]<defaults.minViews||plan.analysis.angles[i]<defaults.minAngle;if($('showGdop').checked&&!gap)return;ctx.fillStyle=gap?'#ff8f80a0':'#6cda9c38';const [a,b]=px(p);ctx.fillRect(a-size/2,b-size/2,size,size);});
+      plan.points.forEach((p,i)=>{const gap=plan.networkMaps?!plan.networkMaps.control_covered[i]:plan.analysis.counts[i]<defaults.minViews||plan.analysis.angles[i]<defaults.minAngle;if($('showGdop').checked&&!gap)return;ctx.fillStyle=gap?'#ff8f80a0':'#6cda9c38';const [a,b]=px(p);ctx.fillRect(a-size/2,b-size/2,size,size);});
     }
     if(plan){
       // Path only: individual photo dots obscure the route at survey scale.
@@ -235,7 +289,29 @@
     canvas.classList.toggle('editing',mode!=='view');canvas.parentElement.classList.toggle('editing',mode!=='view');
     $('mapToolHint').textContent=mode==='boundary'?'Click at least three corners on the map, then Use boundary. Transit can cross outside this imaging boundary.':mode==='exclude'?'Click the map to keep GCPs away from water, unstable ground or inaccessible areas. Exclusions do not change the flight path.':'Refine the survey area or avoid unsuitable GCP locations.';
   }
-  function exportCsv(rows,name){const url=URL.createObjectURL(new Blob([rows.join('\n')],{type:'text/csv'})),a=document.createElement('a');a.href=url;a.download=(site?.id||'custom')+'-'+name+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+  function download(content,name,type){
+    const url=URL.createObjectURL(new Blob([content],{type})),a=document.createElement('a');
+    a.href=url;a.download=(site?.id||'custom')+'-'+name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }
+  function exportCsv(rows,name){download(rows.join('\n'),name+'.csv','text/csv');}
+  $('exportComparison').addEventListener('click',()=>{
+    if(!plan?.comparison)return;
+    download(JSON.stringify({coordinates:coordinates(),points:plan.points,comparison:plan.comparison}),
+      'gcp-comparison.json','application/json');
+  });
+  $('exportComparisonCells').addEventListener('click',()=>{
+    if(!plan?.comparison)return;
+    const {origin_m:[x,y]}=coordinates(),c=plan.comparison;
+    const shared=['weighted_gdop','visible_views','occluded_views','marker_views','gsd_m','slope_deg','eligible'];
+    const fields=['nearest_gcp_m','horizontal_sigma_m','vertical_sigma_m','within_targets','control_covered'];
+    const rows=[['method','x_m','y_m','z_m',...shared,'selected',...fields].join(',')];
+    for(const [id,entry] of Object.entries(c.methods)){
+      const selected=new Set(entry.indices);
+      plan.points.forEach((p,i)=>rows.push([id,p[0]+x,p[1]+y,p[2],...shared.map(key=>c.cells[i][key]),
+        selected.has(i),...fields.map(key=>entry.maps?.[key][i])].join(',')));
+    }
+    exportCsv(rows,'gcp-comparison-cells');
+  });
   $('exportGcps').addEventListener('click',()=>{
     if(!plan)return;const rows=['id,easting_m,northing_m,elevation_m,visible_geometry_score,crs,vertical_datum'];
     plan.gcps.points.forEach((p,i)=>rows.push(['GCP'+(i+1),(p[0]+(site?.west||0)).toFixed(3),(p[1]+(site?.south||0)).toFixed(3),p[2].toFixed(3),plan.gcps.values[i].toFixed(6),site?.crs||'local',site?.verticalDatum||'local'].join(',')));exportCsv(rows,'gcps');

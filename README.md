@@ -65,6 +65,85 @@ if plan is not None:
 
 All coordinates and distances are local metres. Direct Python callers can set `use_sample_bounds=True` to seed routes around their known terrain samples. Otherwise the supplied width and height retain their rectangular mission extent. The Python function also accepts `gcp_allowed(point)` for a hard placement filter and `surface_at(x,y)` for surface-aware GCP observation visibility. The Python docstring documents camera parameters, optional start/end transit positions, a separate simple flight boundary, terrain callbacks, progress callbacks, and the search budget. `plan` is null when the sampled search finds no accepted route. Python raises ValueError for invalid settings.
 
+## GDOP Planner V2
+
+The flight search still produces its original route, photos, and GCP fields.
+The comparison runs once on the accepted photos and uses the same candidates,
+count, and measurement data for legacy greedy, regular grid, K-medoids,
+constrained CVT, edge K-medoids, and edge CVT. The visualizer defaults to 12 fixed
+GCPs. In count-search mode, all six methods use the accepted route's GCP count.
+
+In **GCP network comparison**, select a network to view its coordinates, GCP
+markers, and predicted coverage in 2D or 3D. The highest-ranked method opens by
+default. The table shows coverage by distance to control, the fraction of all
+cells meeting both uncertainty targets and the control-distance limit, P95
+uncertainty, and network runtime. Heatmap layers use the calculated GDOP,
+visibility, GSD, control distance, and uncertainty arrays. Download the comparison
+JSON for ranks, settings, cell observations and method maps, or the cell CSV for
+projected coordinates, map values and a selected-control flag. The flight CSV
+and GCP CSV keep their existing columns. The GCP CSV uses the displayed network.
+
+### Standalone Python and ArcGIS
+
+Copy or import just `drone_optimizer.py` from the same ArcGIS script tool that
+currently calls `optimize`. The standalone file needs neither a browser nor a
+server. NumPy speeds up large clustering assignments when installed, with a
+standard-library fallback. Existing callers can opt in by passing
+`comparison={}`. Call `compare_gcps(points, cameras, ...)` directly to compare
+networks on a flight that has already been planned.
+
+```python
+from drone_optimizer import optimize, raster_surface, export_gcp_comparison
+
+# Reuse the script tool's projected DEM values in metres. Pass raster rows
+# south to north and columns west to east, with None for NoData.
+surface = raster_surface(dem_values, columns, rows, width_m, height_m)
+result = optimize(points, width=width_m, height=height_m, terrain_at=surface,
+                  gcp_count=12, comparison={})
+if result["plan"]:
+    export_gcp_comparison(result, output_folder, origin=(west_m, south_m),
+                          crs=projected_wkt, vertical_datum=height_datum,
+                          raster=True)
+```
+
+Width and height in the example span the outer **cell centers**, and the
+origin is the southwest cell center. The ASCII raster export uses square cells
+and writes WKT projection sidecars. Leave `raster=False` for rectangular grids
+or scattered samples. Pass a `surface_at` callback or second raster to model
+trees and structures when a DSM is available. The terrain and placement inputs
+use the existing metric coordinate and mask contract. For direct comparison,
+pass cells already clipped to the survey and use `boundary` to constrain
+placements and define the perimeter.
+
+The comparison uses raster traversal on supplied grids, or sampled rays for
+arbitrary height callbacks. A bare-earth DEM models terrain occlusion. A DSM
+can include raised structures at the resolution of the supplied surface.
+The known-camera pinhole model supplies GSD and local triangulation covariance
+alongside weighted GDOP. GCP feasibility uses up to 15 degrees of slope,
+at least six marker observations at up to 60 degrees incidence, marker width
+of at least 10 pixels, plus the existing placement mask, exclusions and spacing.
+The default marker is 25 cm wide and control survey noise is 2 cm per axis.
+Rasters with incomplete data retain gaps, and coverage statistics are measured
+over the supplied elevation cells.
+
+The independent evaluator adds a regularized spatial datum/deformation model
+to each cell's local triangulation covariance. Ranking favors coverage on
+observable terrain, overall control coverage, target attainment, then the
+worst target-normalized P95 and maximum distance to control. Predicted precision
+depends on model assumptions about camera poses, control and image noise.
+Validate achieved accuracy with independent field checkpoints.
+
+Defaults are elevation weight 2, alpha 2, beta 0.3, perimeter allocation 33%,
+image noise 0.5 px, and provisional horizontal and vertical 1-sigma targets of
+5 cm and 10 cm. The visualizer defaults the comparison distance to one-third of
+the survey diagonal unless a distance is entered. Optional research modes
+increase placement refinement, run 100 Monte Carlo trials over sampled cells,
+and test half and double the assumed control survey noise. They are available
+under Advanced settings or as `refine=True`, `monte_carlo=True`, and
+`sensitivity=True` in the Python comparison settings. Placement iterations and
+swap shortlists are bounded. A method can report infeasible when its heuristic
+cannot fill the requested budget under the placement constraints.
+
 ## Algorithm and limits
 
 The pre-flight GDOP formula and fixed-count placement ranking follow Sharma et al., *GDOP-Based GCP Optimization for UAV Photogrammetry*, Section II-A equations 1–3 and II-B. Unit camera-to-point directions form A and the score is sqrt(trace(inverse(A transpose A))). The selector takes the lowest finite point scores, with the requested minimum spacing. Setting `min_gcp_spacing=0` gives the paper's unconstrained ranking on the supplied candidate set.
@@ -105,7 +184,7 @@ Verification: `node orbit-recorder.test.cjs` checks lifecycle behavior with mock
 
 ```sh
 python verify_mesh_assets.py
-python -m unittest -v test_drone_optimizer test_planner_request
+python -m unittest -v
 node optimizer.test.cjs
 node network.test.cjs
 node capture-planning.test.cjs

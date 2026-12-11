@@ -159,7 +159,7 @@
       }
       if(scene.showGdop&&scene.plan||scene.showPlacement){
         const points=scene.plan?.points||this.groundPoints;
-        const scale=GdopHeatmap.range(scene.plan?.heatmap);
+        const scale=GdopHeatmap.range(scene.plan?.heatmap,scene.plan?.heatmapLayer);
         const half=Math.min(scene.width,scene.height)/(scene.site?.gridSize-1||10)*.43;
         points.forEach((p,i)=>{
           if(scene.showGdop&&scene.plan)ctx.fillStyle=GdopHeatmap.color(scene.plan.heatmap?.[i],scale);
@@ -173,7 +173,7 @@
         });
       }
       if(scene.showCoverage&&scene.plan)scene.plan.points.forEach((p,i)=>{
-        const gap=scene.plan.analysis.counts[i]<4||scene.plan.analysis.angles[i]<10;if(scene.showGdop&&!gap)return;const q=project(p);ctx.fillStyle=gap?'#ff9382':'#6ce2a477';ctx.fillRect(q.x-1.5,q.y-1.5,3,3);
+        const gap=scene.plan.networkMaps?!scene.plan.networkMaps.control_covered[i]:scene.plan.analysis.counts[i]<4||scene.plan.analysis.angles[i]<10;if(scene.showGdop&&!gap)return;const q=project(p);ctx.fillStyle=gap?'#ff9382':'#6ce2a477';ctx.fillRect(q.x-1.5,q.y-1.5,3,3);
       });
       scene.exclusions.forEach(e=>{
         const ring=Array.from({length:49},(_,i)=>{

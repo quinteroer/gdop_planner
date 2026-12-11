@@ -25,6 +25,8 @@ from functools import lru_cache
 from itertools import combinations
 import heapq
 import math
+import random
+from time import perf_counter
 
 
 def gdop(point, cameras):
@@ -112,7 +114,8 @@ def _photos(path, spacing):
     return photos
 
 
-def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None, occlusion_tolerance=.05, include_geometry=False):
+def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None,
+             occlusion_tolerance=.05, include_geometry=False, cell_geometry=False):
     width_per_height = camera['sensor_width_mm'] / camera['focal_length_mm']
     height_per_height = camera['sensor_height_mm'] / camera['focal_length_mm']
     radians = math.radians(camera['heading_deg'])
@@ -134,11 +137,13 @@ def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None, o
         bins.setdefault(key,[]).append(position)
     records = []
     for point in points:
+        buried = False
         if terrain_at is not None:
             surface=terrain_at(point[0],point[1])
             # A height field models cover as opaque above the ground target.
             # Such a target contributes no camera observation rows to A.
-            if surface is None or not math.isfinite(surface) or surface>point[2]+occlusion_tolerance:
+            buried = surface is None or not math.isfinite(surface) or surface>point[2]+occlusion_tolerance
+            if buried and not cell_geometry:
                 records.append({'gdop':math.inf,'views':0,'view_spread_deg':0.0})
                 if requirements is not None:
                     return None
@@ -148,13 +153,21 @@ def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None, o
             for y in range(math.floor((point[1]-radius_y)/cell),math.floor((point[1]+radius_y)/cell)+1):
                 nearby.extend(bins.get((x,y),()))
         visible = []
+        occluded = 0
         for position in nearby:
             height = position[2] - point[2]
             dx, dy = point[0] - position[0], point[1] - position[1]
             across, along = dx*cosine - dy*sine, dx*sine + dy*cosine
             if height <= 0 or abs(across) > height*width_per_height/2 + 1e-8 or abs(along) > height*height_per_height/2 + 1e-8:
                 continue
-            if terrain_at is not None:
+            if buried:
+                occluded += 1
+                continue
+            if terrain_at is not None and cell_geometry and hasattr(terrain_at, 'ray_blocked'):
+                if terrain_at.ray_blocked(point,position,occlusion_tolerance):
+                    occluded += 1
+                    continue
+            elif terrain_at is not None:
                 steps = max(2, math.ceil(_distance(point, position) / ray_step))
                 blocked = False
                 for k in range(1, steps):
@@ -164,6 +177,7 @@ def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None, o
                         blocked = True
                         break
                 if blocked:
+                    occluded += 1
                     continue
             visible.append(position)
         directions = []
@@ -175,12 +189,14 @@ def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None, o
         # the exact maximum spread once for the final accepted flight below.
         min_dot = 1.0
         threshold = math.cos(math.radians(requirements[1])) if requirements else -2.0
-        for a,b in combinations(directions,2):
+        for a,b in (() if cell_geometry else combinations(directions,2)):
             min_dot = min(min_dot,a[0]*b[0]+a[1]*b[1]+a[2]*b[2])
             if min_dot <= threshold:
                 break
         records.append({'gdop': gdop(point, visible), 'views': len(visible),
                         'view_spread_deg': math.degrees(math.acos(max(-1, min(1, min_dot))))})
+        if cell_geometry:
+            records[-1].update(cameras=visible, occluded=occluded)
         if include_geometry:
             records[-1]['cameras'] = visible
             records[-1]['matrix'] = [[sum(u[i]*u[j] for u in directions) for j in range(3)] for i in range(3)]
@@ -230,7 +246,8 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
              exclusions=(), start=None, end=None, turn_radius=5.0,
              path_step=2.0, improvement_passes=2, objective="distance",
              max_route_evaluations=None, on_progress=None,
-             gcp_allowed=None, surface_at=None, use_sample_bounds=False):
+             gcp_allowed=None, surface_at=None, use_sample_bounds=False,
+             comparison=None):
     """Return {'plan': dict or None, 'diagnostics': dict}.
 
     All coordinates and distances are local metres. Camera defaults model the
@@ -261,6 +278,9 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
     Rounded quadratic turns are sampled and checked. turn_radius controls corner
     trimming distance, not a certified aircraft minimum turn radius.
     start/end, if supplied, are [x,y] transit endpoints at the survey elevation.
+    Set comparison={} to attach the six-method comparison to the accepted
+    flight, or pass compare_gcps keyword settings in that mapping. Existing
+    flight/GCP output fields retain their route-search meaning.
     The result has no launch, landing, battery or wind model.
     """
     if objective not in ('distance', 'gcp_count', 'time', 'height'):
@@ -314,6 +334,7 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
     boundary, flight_boundary = polygon(boundary), polygon(flight_boundary)
     if any(not (0 <= p[0] <= width and 0 <= p[1] <= height) for p in points):
         raise ValueError('Terrain samples must lie within the site dimensions')
+    terrain_points = points
     points = [p for p in points if _inside(p, boundary)]
     if not points:
         raise ValueError('No terrain samples inside the imaging boundary')
@@ -653,6 +674,17 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
                 best = current
     if best is not None:
         best['analysis'] = _analyze(points,best['cams'],cam,terrain_at,path_step)
+        if comparison is not None:
+            options = dict(comparison)
+            options.setdefault('count', best['gcp_count'])
+            options.setdefault('max_distance', max_gcp_distance)
+            options.setdefault('reference_height', best['altitude_m'])
+            comparison_terrain = options.pop('terrain_at', None) or terrain_at or _sample_surface(terrain_points)
+            best['comparison'] = compare_gcps(
+                points, best['cams'], camera=cam, boundary=boundary,
+                terrain_at=comparison_terrain,
+                surface_at=surface_at, allowed=placement_allowed,
+                spacing=min_gcp_spacing, **options)
     return {'plan':best,'points':points,'diagnostics':{'evaluated_routes':evaluated,'rejections':dict(failures),
             'optimality':'Shortest accepted candidate found by bounded geometric search',
             'objective':objective,
@@ -666,3 +698,591 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             'refinement_order':'Largest shortcut first, spatially distributed tie breaks',
             'refinement_checks':refinement_checks,
             'gcp_surface_visibility':surface_at is not None}}
+
+
+def _sample_surface(points):
+    """Build a bilinear height callback from a rectilinear DEM sample grid."""
+    from bisect import bisect_left, bisect_right
+
+    xs, ys = (sorted({p[axis] for p in points}) for axis in (0, 1))
+    if min(len(xs), len(ys)) < 2 or len(xs) * len(ys) != len(points):
+        return None
+    heights = {(x, y): z for x, y, z in points}
+
+    def surface(x, y):
+        if not (xs[0] <= x <= xs[-1] and ys[0] <= y <= ys[-1]):
+            return None
+        i = min(bisect_right(xs, x) - 1, len(xs) - 2)
+        j = min(bisect_right(ys, y) - 1, len(ys) - 2)
+        u = (x - xs[i]) / (xs[i + 1] - xs[i])
+        v = (y - ys[j]) / (ys[j + 1] - ys[j])
+        return sum(heights[xs[i+a], ys[j+b]] * wx * wy
+                   for a, wx in enumerate((1-u, u))
+                   for b, wy in enumerate((1-v, v)))
+
+    def ray_blocked(point,camera,tolerance):
+        cuts = [0.,1.]
+        for first,last,axis in zip(point,camera,(xs,ys)):
+            if first == last:
+                continue
+            low,high = sorted((first,last))
+            cuts.extend((coordinate-first)/(last-first)
+                        for coordinate in axis[bisect_right(axis,low):bisect_left(axis,high)])
+        cuts.sort()
+        x,y,z = point
+        dx,dy,dz = (b-a for a,b in zip(point,camera))
+
+        def clearance(t):
+            elevation = surface(x+t*dx,y+t*dy)
+            return z+t*dz-elevation if elevation is not None else -math.inf
+
+        first = clearance(0.)
+        for a,b in zip(cuts,cuts[1:]):
+            middle,last = clearance((a+b)/2),clearance(b)
+            if min(first,middle,last) < -tolerance:
+                return True
+            # Linear x/y and bilinear elevation produce a quadratic over
+            # each cell interval. Test its interior minimum when convex.
+            quadratic = 2*(first+last-2*middle)
+            linear = last-first-quadratic
+            if quadratic>0 and -2*quadratic<linear<0:
+                if first-linear**2/(4*quadratic) < -tolerance:
+                    return True
+            first = last
+        return False
+
+    surface.ray_blocked = ray_blocked
+    surface.sample_steps_m = tuple(min(b-a for a,b in zip(axis,axis[1:])) for axis in (xs,ys))
+    surface.resolution_m = min(surface.sample_steps_m)
+    return surface
+
+
+def _cholesky(matrix, tolerance=1e-10):
+    size = len(matrix)
+    scale = max(matrix[i][i] for i in range(size))
+    factor = [[0.] * size for _ in range(size)]
+    for i in range(size):
+        for j in range(i+1):
+            value = matrix[i][j] - sum(factor[i][k]*factor[j][k] for k in range(j))
+            if i == j:
+                if value <= scale * tolerance:
+                    return None
+                factor[i][j] = math.sqrt(value)
+            else:
+                factor[i][j] = value / factor[j][j]
+    return factor
+
+
+def _covariance(information):
+    """Invert a small positive definite information matrix by Cholesky solves."""
+    factor = _cholesky(information)
+    if factor is None:
+        return None
+    size = len(factor)
+    inverse_factor = [[0.] * size for _ in range(size)]
+    for i in range(size):
+        inverse_factor[i][i] = 1/factor[i][i]
+        for j in range(i):
+            inverse_factor[i][j] = -sum(factor[i][k]*inverse_factor[k][j]
+                                         for k in range(j,i)) / factor[i][i]
+    return [[sum(inverse_factor[k][i]*inverse_factor[k][j] for k in range(max(i,j),size))
+             for j in range(size)] for i in range(size)]
+
+
+def _outer_add(matrix, row, weight=1.):
+    for i, value in enumerate(row):
+        for j in range(i+1):
+            matrix[i][j] += weight * value * row[j]
+
+
+def _cell_measurements(points, cameras, camera, terrain, surface, ray_step,
+                       reference_height, image_noise, min_incidence, marker_size):
+    if surface:
+        resolution = getattr(surface, 'resolution_m', 2 * ray_step)
+        ray_step = min(ray_step, resolution/2)
+    def observations():
+        for offset in range(0,len(points),256):
+            yield from _analyze(points[offset:offset+256],cameras,camera,surface,ray_step,
+                                cell_geometry=True,occlusion_tolerance=.5 if surface is not terrain else .05)
+
+    yaw = math.radians(camera['heading_deg'])
+    sine, cosine = math.sin(yaw), math.cos(yaw)
+    fx = camera['focal_length_mm'] * camera['image_width_px'] / camera['sensor_width_mm']
+    fy = camera['focal_length_mm'] * camera.get(
+        'image_height_px', camera['image_width_px'] * camera['sensor_height_mm'] /
+        camera['sensor_width_mm']) / camera['sensor_height_mm']
+    sample_steps = getattr(terrain,'sample_steps_m',None)
+    cell_area = math.prod(sample_steps) if sample_steps else None
+    for point, record in zip(points, observations()):
+        x, y, z = point
+        gradient = []
+        for axis in (0,1):
+            offset = [0.,0.]
+            spacing = getattr(terrain,'sample_steps_m',(ray_step,ray_step))[axis]
+            offset[axis] = spacing
+            lower, upper = ((terrain(x+sign*offset[0],y+sign*offset[1]) if terrain else z)
+                            for sign in (-1,1))
+            lower_ok = lower is not None and math.isfinite(lower)
+            upper_ok = upper is not None and math.isfinite(upper)
+            difference = (upper if upper_ok else z) - (lower if lower_ok else z)
+            gradient.append(difference / (2*spacing if lower_ok and upper_ok else spacing))
+        slope = math.hypot(*gradient)
+        normal_scale = math.hypot(1,slope)
+        direction_info = [[0.] * 3 for _ in range(3)]
+        image_info = [[0.] * 3 for _ in range(3)]
+        views, marker_views, gsd = 0, 0, math.inf
+        normal = (-gradient[0]/normal_scale, -gradient[1]/normal_scale, 1/normal_scale)
+        for cx, cy, cz in record.get('cameras', ()):
+            dx, dy, height = x-cx, y-cy, cz-z
+            distance = math.hypot(dx,dy,height)
+            incidence = (height+gradient[0]*dx+gradient[1]*dy)/(normal_scale*distance)
+            if incidence < min_incidence:
+                continue
+            across, along = dx*cosine-dy*sine, dx*sine+dy*cosine
+            row_u = (fx*cosine/height, -fx*sine/height, fx*across/height**2)
+            row_v = (fy*sine/height, fy*cosine/height, fy*along/height**2)
+            # Worst-direction scale of the pinhole Jacobian restricted to
+            # the terrain tangent plane. The smaller singular value governs
+            # whether a square marker is resolved in both directions.
+            uu, vv = (sum(v*v for v in row)-sum(a*b for a,b in zip(row,normal))**2
+                      for row in (row_u,row_v))
+            uv = sum(a*b for a,b in zip(row_u,row_v))-(
+                sum(a*b for a,b in zip(row_u,normal))*sum(a*b for a,b in zip(row_v,normal)))
+            eigen = (uu*vv-uv*uv) / max(1e-30,(uu+vv+math.hypot(uu-vv,2*uv))/2)
+            resolution = 1/math.sqrt(eigen) if eigen > 0 else math.inf
+            views += 1
+            marker_views += marker_size >= 10 * resolution
+            gsd = min(gsd,resolution)
+            _outer_add(direction_info, (-dx/distance,-dy/distance,height/distance),
+                       (reference_height*incidence/distance)**2)
+            for row in (row_u,row_v):
+                _outer_add(image_info,row,1/image_noise**2)
+        weighted, local = _covariance(direction_info), _covariance(image_info)
+        yield {
+            'weighted_gdop': math.sqrt(sum(weighted[i][i] for i in range(3))) if weighted else None,
+            'visible_views': views, 'occluded_views': record.get('occluded',0),
+            'marker_views': marker_views, 'gsd_m': gsd if math.isfinite(gsd) else None,
+            'slope_deg': math.degrees(math.atan(slope)), 'surface_normal':normal,
+            'observable':local is not None, 'cell_area_m2':cell_area,
+            'local_variance_m2': [local[i][i] for i in range(3)] if local else None,
+            'legacy_gdop': record['gdop'] if math.isfinite(record['gdop']) else None,
+        }
+
+
+def _place_network(method, points, coords, candidates, edge_distance, count, spacing,
+                   cells, bounds, alpha, beta, perimeter, refine):
+    edge_method = method.startswith('edge_')
+    base = method[5:] if edge_method else method
+    scale = max(math.hypot(bounds[2]-bounds[0],bounds[3]-bounds[1]),1.)
+    gdop_scale = sorted(cells[i]['weighted_gdop'] for i in candidates)[len(candidates)//2]
+    quality = {i: cells[i]['weighted_gdop']/gdop_scale for i in candidates}
+    # Reserve a perimeter quota within a band tied to nominal control spacing.
+    band = scale / (4*math.sqrt(count))
+    edges = {i for i in candidates if edge_distance[i] <= band}
+    quota = round(count*perimeter) if edge_method else 0
+    selected = []
+
+    def feasible(i, chosen):
+        return i not in chosen and all(points[i][:2] != points[j][:2] and
+                                       _distance(points[i],points[j])+1e-9 >= spacing
+                                       for j in chosen)
+
+    if base == 'greedy':
+        for i in sorted(candidates,key=lambda i:(cells[i]['legacy_gdop'],i)):
+            if feasible(i,selected):
+                selected.append(i)
+            if len(selected) == count:
+                break
+    else:
+        west,south,east,north = bounds
+        columns = min(count,max(1,round(math.sqrt(count*max(1,east-west)/max(1,north-south)))))
+        rows = math.ceil(count/columns)
+        targets = []
+        mean_z = sum(p[2] for p in coords)/len(coords)
+        for row in range(rows):
+            n = count//rows + (row < count%rows)
+            targets.extend((west+(col+.5)*(east-west)/n,
+                            south+(row+.5)*(north-south)/rows,mean_z) for col in range(n))
+        if quota:
+            perimeter_targets = ((west,south),(east,south),(east,north),(west,north))
+            ring = []
+            for k in range(quota):
+                side,fraction = divmod(4*k/quota,1.)
+                a,b = perimeter_targets[int(side)],perimeter_targets[(int(side)+1)%4]
+                ring.append((a[0]+fraction*(b[0]-a[0]),a[1]+fraction*(b[1]-a[1]),mean_z))
+            targets = ring+targets
+        for k,target in enumerate(targets[:count]):
+            available = (i for i in candidates if feasible(i,selected) and (k>=quota or i in edges))
+            def seed_distance(i):
+                if base == 'grid' or k<quota:
+                    return _distance(points[i],target)
+                return math.dist(coords[i],target)
+            nearest = min(available,key=lambda i:(seed_distance(i),i),default=None)
+            if nearest is None:
+                break
+            selected.append(nearest)
+    if len(selected) != count or base in ('greedy','grid'):
+        return selected
+
+    # Lloyd-style cluster updates use O(cells + candidates) memory. For
+    # large medoid clusters, shortlist by distance to their spatial median
+    # surrogate (the centroid) before scoring actual candidate locations.
+    nearest_groups = None
+    if len(coords)*count >= 10000:
+        try:
+            import numpy as np
+        except ImportError:
+            pass
+        else:
+            coordinates = np.asarray(coords)
+            block_size = max(1,65536//count)
+
+            def nearest_groups(indices):
+                centers = coordinates[indices]
+                for offset in range(0,len(coords),block_size):
+                    delta = coordinates[offset:offset+block_size,None,:]-centers
+                    yield from np.argmin(np.einsum('nki,nki->nk',delta,delta),axis=1).tolist()
+
+    for _ in range(16 if refine else 6):
+        groups = [[] for _ in selected]
+        pools = [[] for _ in selected]
+        assignments = (nearest_groups(selected) if nearest_groups else
+                       (min(range(count),key=lambda j:math.dist(point,coords[selected[j]]))
+                        for point in coords))
+        for i,j in enumerate(assignments):
+            groups[j].append(i)
+            if i in quality:
+                pools[j].append(i)
+        changed = False
+        for j,group in enumerate(groups):
+            if not group:
+                continue
+            previous = selected[j]
+            others = selected[:j]+selected[j+1:]
+            pool = [i for i in pools[j] if feasible(i,others) and (j>=quota or i in edges)]
+            center = tuple(sum(coords[i][axis] for i in group)/len(group) for axis in range(3))
+            def penalty(i):
+                return beta * quality[i] + (alpha * edge_distance[i]/scale if j<quota else 0)
+            if base == 'cvt':
+                score = lambda i: (math.dist(coords[i],center)/scale)**2+penalty(i)
+            else:
+                pool = sorted(pool,key=lambda i:math.dist(coords[i],center)/scale+penalty(i))[:48]
+                score = lambda i: (sum(math.dist(coords[i],coords[q]) for q in group) /
+                                   (len(group)*scale)+penalty(i))
+            selected[j] = min([previous]+pool,key=lambda i:(score(i),i))
+            changed |= selected[j] != previous
+        if not changed:
+            break
+    if refine and base == 'k_medoids':
+        # Refine medoids against every cell using one-at-a-time swaps, with
+        # a bounded shortlist and cached distances to the unaffected centers.
+        for slot,old in enumerate(selected):
+            others = selected[:slot]+selected[slot+1:]
+            remaining = [min((math.dist(p,coords[i]) for i in others),default=math.inf)
+                         for p in coords]
+            nearby = sorted((i for i in candidates if feasible(i,others) and (slot>=quota or i in edges)),
+                            key=lambda i:math.dist(coords[i],coords[old]))[:32]
+            def cost(i):
+                support = sum(min(d,math.dist(p,coords[i])) for d,p in zip(remaining,coords))
+                return support/(len(coords)*scale) + beta*quality[i]/count + (
+                    alpha*edge_distance[i]/(scale*count) if slot<quota else 0)
+            selected[slot] = min([old]+nearby,key=lambda i:(cost(i),i))
+    return selected
+
+
+def _network_evaluation(points, cells, selected, descriptors, max_distance,
+                        horizontal_target, vertical_target, survey_noise, trials):
+    # Linearized spatial datum/deformation model. Control uncertainty and
+    # local triangulation noise enter independently of placement cost.
+    covariances = []
+    for axis in range(3):
+        information = [[float(i == j) for j in range(4)] for i in range(4)]
+        for i in selected:
+            variance = cells[i]['local_variance_m2'][axis]+survey_noise**2
+            _outer_add(information,descriptors[i],1/variance)
+        covariances.append(_covariance(information))
+    maps = {key:[] for key in ('nearest_gcp_m','horizontal_sigma_m','vertical_sigma_m',
+                                'within_targets','control_covered')}
+    for point, cell, design in zip(points,cells,descriptors):
+        nearest = min(_distance(point,points[i]) for i in selected)
+        variance = cell['local_variance_m2']
+        horizontal = vertical = None
+        if variance:
+            total = [v+sum(design[i]*design[j]*cov[i][j] for i in range(4) for j in range(4))
+                     for v,cov in zip(variance,covariances)]
+            horizontal, vertical = math.sqrt(total[0]+total[1]),math.sqrt(total[2])
+        covered = nearest <= max_distance
+        meets = covered and horizontal is not None and horizontal <= horizontal_target and vertical <= vertical_target
+        for key,value in zip(maps,(nearest,horizontal,vertical,meets,covered)):
+            maps[key].append(value)
+    def percentile(values):
+        # Include unobservable cells in the denominator and order them last.
+        ordered = sorted(v for v in values if v is not None)
+        position = math.ceil(.95*len(values))-1
+        return ordered[position] if position < len(ordered) else None
+    metrics = {
+        'coverage_fraction': sum(maps['control_covered'])/len(points),
+        'target_fraction': sum(maps['within_targets'])/len(points),
+        'observable_coverage_fraction':sum(visible and cell['observable'] for visible,cell in
+                                           zip(maps['control_covered'],cells))/len(points),
+        'horizontal_p95_m': percentile(maps['horizontal_sigma_m']),
+        'vertical_p95_m': percentile(maps['vertical_sigma_m']),
+        'max_gcp_distance_m': max(maps['nearest_gcp_m']),
+    }
+    if trials:
+        # Each trial draws one shared datum field plus independent local
+        # triangulation errors on a deterministic, bounded set of cells.
+        rng = random.Random(42)
+        stride = max(1,math.ceil(len(points)/128))
+        samples_at = [(descriptors[i],tuple(math.sqrt(v) for v in cells[i]['local_variance_m2']))
+                      for i in range(0,len(points),stride) if cells[i]['observable']]
+        factors = [_cholesky(cov,tolerance=0.) for cov in covariances]
+        horizontal_sq = vertical_sq = 0.
+        for _ in range(trials):
+            fields = []
+            for factor in factors:
+                draws = [rng.gauss(0,1) for _ in range(4)]
+                fields.append([sum(a*b for a,b in zip(row,draws)) for row in factor])
+            for design,local in samples_at:
+                x,y,z = (sum(a*b for a,b in zip(design,field))+rng.gauss(0,noise)
+                         for field,noise in zip(fields,local))
+                horizontal_sq += x*x+y*y
+                vertical_sq += z*z
+        samples = len(samples_at)*trials
+        metrics['monte_carlo'] = {
+            'trials_per_cell':trials, 'samples':samples,
+            'horizontal_rms_m':math.sqrt(horizontal_sq/samples) if samples else None,
+            'vertical_rms_m':math.sqrt(vertical_sq/samples) if samples else None,
+        }
+    return metrics,maps
+
+
+def compare_gcps(points, cameras, *, camera=None, terrain_at=None, surface_at=None,
+                 boundary=None, allowed=None, count=12, spacing=16., max_distance=None,
+                 elevation_weight=2., alpha=2., beta=.3, perimeter=.33,
+                 image_noise=.5, horizontal_target=.05, vertical_target=.10,
+                 reference_height=None, ray_step=2., min_views=6, max_slope=15.,
+                 max_incidence=60., marker_size=.25, survey_noise=.02,
+                 monte_carlo=False, refine=False, sensitivity=False):
+    """Compare six GCP networks for fixed nadir photos in local metric coordinates.
+
+    Supply a DEM/DSM callback with optional resolution_m and None for NoData.
+    A complete rectilinear sample grid can serve as the DEM when omitted.
+    Predictions use a linearized 4-term spatial datum model with a 1 m
+    coefficient prior, independent surveyed control noise, and known camera
+    poses for local triangulation. Each sample represents equal horizontal area.
+    Returns JSON-safe metrics and maps with arrays in input point order.
+    """
+    points = [tuple(p) for p in points]
+    cameras = [tuple(p) for p in cameras]
+    if not points or not cameras or any(len(p)!=3 or not all(map(math.isfinite,p))
+                                         for p in points+cameras):
+        raise ValueError('Provide finite terrain points and camera centers')
+    if not isinstance(count,int) or count<1 or len(points)!=len(set(points)):
+        raise ValueError('Provide a positive count and unique terrain samples')
+    positive = (image_noise,horizontal_target,vertical_target,ray_step,marker_size,
+                survey_noise,elevation_weight)
+    if (any(not math.isfinite(v) or v<=0 for v in positive) or
+            any(not math.isfinite(v) or v<0 for v in (spacing,alpha,beta,perimeter)) or
+            perimeter>1 or not 0<=max_slope<=90 or not 0<=max_incidence<90 or
+            not isinstance(min_views,int) or min_views<2):
+        raise ValueError('Invalid comparison settings')
+    if allowed is not None and len(allowed)!=len(points):
+        raise ValueError('Placement mask must match terrain samples')
+    cam = dict(sensor_width_mm=4.,sensor_height_mm=3.,
+               focal_length_mm=2.5/math.tan(math.radians(82.1/2)),
+               image_width_px=8064,heading_deg=0.)
+    cam.update(camera or {})
+    if any(not math.isfinite(v) or (k!='heading_deg' and v<=0) for k,v in cam.items()):
+        raise ValueError('Camera parameters must be finite and positive')
+    terrain = terrain_at or _sample_surface(points)
+    bounds = tuple(fn(p[axis] for p in points) for fn in (min,max) for axis in (0,1))
+    west,south,east,north = bounds
+    scale = max(1.,math.hypot(east-west,north-south))
+    if max_distance is None:
+        max_distance = scale/3
+    if reference_height is None:
+        reference_height = max(p[2] for p in cameras)-min(p[2] for p in points)
+    if any(not math.isfinite(v) or v<=0 for v in (max_distance,reference_height)):
+        raise ValueError('Control distance and reference height must be positive')
+    if boundary is not None:
+        boundary = list(boundary)
+    start = perf_counter()
+    cells = list(_cell_measurements(points,cameras,cam,terrain,surface_at or terrain,
+                                    ray_step,reference_height,image_noise,
+                                    math.cos(math.radians(max_incidence)),marker_size))
+    candidates = []
+    for i,(point,cell) in enumerate(zip(points,cells)):
+        eligible = ((allowed is None or allowed[i]) and _inside(point,boundary) and
+                    cell['slope_deg']<=max_slope and cell['marker_views']>=min_views and
+                    all(cell[key] is not None for key in
+                        ('weighted_gdop','legacy_gdop','local_variance_m2')))
+        cell['eligible'] = bool(eligible)
+        if eligible:
+            candidates.append(i)
+    geometry_seconds = perf_counter()-start
+    coords = [(x,y,z*elevation_weight) for x,y,z in points]
+    mean_z = sum(p[2] for p in points)/len(points)
+    descriptors = [(1.,(x-(west+east)/2)/scale,(y-(south+north)/2)/scale,
+                    elevation_weight*(z-mean_z)/scale) for x,y,z in points]
+    border = boundary or [(west,south),(east,south),(east,north),(west,north)]
+    def edge_distance(point):
+        x,y = point[:2]
+        best = math.inf
+        for (ax,ay),(bx,by) in zip(border,border[1:]+border[:1]):
+            dx,dy = bx-ax,by-ay
+            t = max(0.,min(1.,((x-ax)*dx+(y-ay)*dy)/max(1e-30,dx*dx+dy*dy)))
+            best = min(best,math.hypot(x-ax-t*dx,y-ay-t*dy))
+        return best
+    edge_distances = {i:edge_distance(points[i]) for i in candidates}
+    methods = ('greedy','grid','k_medoids','cvt','edge_k_medoids','edge_cvt')
+    results = {}
+    trials = 100 if monte_carlo else 0
+    for method in methods:
+        started = perf_counter()
+        selected = (_place_network(method,points,coords,candidates,edge_distances,
+                                   count,spacing,cells,bounds,alpha,beta,perimeter,refine)
+                    if len(candidates)>=count else [])
+        result = {'indices':selected, 'status':'infeasible','rank':None}
+        if len(selected)==count:
+            metrics,maps = _network_evaluation(points,cells,selected,descriptors,max_distance,
+                                               horizontal_target,vertical_target,survey_noise,trials)
+            result.update(status='complete',metrics=metrics,maps=maps)
+            if sensitivity:
+                result['sensitivity'] = {
+                    str(multiplier):_network_evaluation(
+                        points,cells,selected,descriptors,max_distance,horizontal_target,
+                        vertical_target,survey_noise*multiplier,0)[0]
+                    for multiplier in (.5,2.)
+                }
+        else:
+            result['reason'] = ('insufficient eligible cells' if len(candidates)<count
+                                else 'could not satisfy spacing or perimeter quota')
+        result['runtime_s'] = perf_counter()-started
+        results[method] = result
+
+    def rank(method):
+        metrics = results[method]['metrics']
+        h,v = metrics['horizontal_p95_m'],metrics['vertical_p95_m']
+        return (-metrics['observable_coverage_fraction'], -metrics['coverage_fraction'],
+                -metrics['target_fraction'],
+                max(h/horizontal_target,v/vertical_target) if h is not None and v is not None else math.inf,
+                metrics['max_gcp_distance_m'])
+
+    ranking = sorted((m for m in methods if results[m]['status']=='complete'),key=rank)
+    for i,method in enumerate(ranking,1):
+        results[method]['rank'] = i
+    return {'schema_version':2,'cells':cells,'methods':results,'ranking':ranking,
+            'winner':ranking[0] if ranking else None,'eligible_count':len(candidates),
+            'geometry_runtime_s':geometry_seconds,
+            'observable_fraction':sum(cell['observable'] for cell in cells)/len(cells),
+            'terrain_mode':'surface' if surface_at else 'terrain' if terrain else 'none',
+            'ray_method':'cell traversal' if hasattr(surface_at or terrain,'ray_blocked')
+                         else 'sampled height callback' if surface_at or terrain else 'none',
+            'ray_step_m':min(ray_step,getattr(surface_at or terrain,'resolution_m',2*ray_step)/2),
+            'settings':{'count':count,'spacing_m':spacing,'max_distance_m':max_distance,
+                        'reference_height_m':reference_height,'min_views':min_views,
+                        'max_slope_deg':max_slope,'max_incidence_deg':max_incidence,
+                        'marker_size_m':marker_size,'survey_noise_m':survey_noise,
+                        'elevation_weight':elevation_weight,'alpha':alpha,'beta':beta,
+                        'perimeter':perimeter,'image_noise_px':image_noise,
+                        'horizontal_target_m':horizontal_target,'vertical_target_m':vertical_target,
+                        'monte_carlo_trials':trials,'refine':refine,'sensitivity':sensitivity}}
+
+
+def raster_surface(elevations, columns, rows, width, height):
+    """Nearest-cell height field with exact traversal of its cell intervals."""
+    if min(columns,rows)<2 or len(elevations)!=rows*columns or min(width,height)<=0:
+        raise ValueError('Invalid terrain grid')
+    dx,dy = width/(columns-1),height/(rows-1)
+
+    def surface(x,y):
+        if not (0<=x<=width and 0<=y<=height):
+            return None
+        return elevations[math.floor(y/dy+.5)*columns+math.floor(x/dx+.5)]
+
+    def ray_blocked(point,camera,tolerance):
+        cuts = [0.,1.]
+        for first,last,step in zip(point,camera,(dx,dy)):
+            if first == last:
+                continue
+            low,high = sorted((first,last))
+            for k in range(math.floor(low/step+.5),math.floor(high/step+.5)):
+                t = ((k+.5)*step-first)/(last-first)
+                if 0<t<1:
+                    cuts.append(t)
+        cuts.sort()
+        x,y,z = point
+        ax,ay,az = camera
+        for a,b in zip(cuts,cuts[1:]):
+            t = (a+b)/2
+            height_at_cell = surface(x+t*(ax-x),y+t*(ay-y))
+            if height_at_cell is None or not math.isfinite(height_at_cell):
+                return True
+            if height_at_cell > min(z+a*(az-z),z+b*(az-z))+tolerance:
+                return True
+        return False
+
+    surface.sample_steps_m = (dx,dy)
+    surface.resolution_m = min(dx,dy)
+    surface.ray_blocked = ray_blocked
+    return surface
+
+
+def export_gcp_comparison(result, destination, *, origin=(0.,0.), crs=None,
+                          vertical_datum=None, raster=False):
+    """Write comparison JSON and cell CSV. Optionally write square-cell ASCII rasters.
+
+    Destination is an existing directory. Supply the projected origin and
+    ArcGIS WKT for georeferenced ASCII rasters. Missing and out-of-survey cells
+    are encoded as -9999 in rasters and blank in CSV.
+    """
+    import csv
+    import json
+    from pathlib import Path
+
+    points, comparison = result['points'], result['plan']['comparison']
+    destination = Path(destination)
+    x0,y0 = origin
+    metadata = dict(origin_m=origin,crs=crs,vertical_datum=vertical_datum)
+    with (destination/'gcp-comparison.json').open('w',encoding='utf-8') as stream:
+        json.dump(dict(points=points,coordinates=metadata,comparison=comparison),stream,allow_nan=False)
+    shared = ('weighted_gdop','visible_views','occluded_views','marker_views','gsd_m','slope_deg','eligible')
+    fields = ('nearest_gcp_m','horizontal_sigma_m','vertical_sigma_m','within_targets','control_covered')
+    with (destination/'gcp-comparison-cells.csv').open('w',encoding='utf-8',newline='') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(('method','x_m','y_m','z_m',*shared,'selected',*fields))
+        for method,entry in comparison['methods'].items():
+            indices = set(entry['indices'])
+            maps = entry.get('maps')
+            for i,((x,y,z),cell) in enumerate(zip(points,comparison['cells'])):
+                writer.writerow((method,x+x0,y+y0,z,*(cell[key] for key in shared),
+                                 i in indices,*(maps[key][i] if maps else None for key in fields)))
+    if raster:
+        xs,ys = (sorted({p[axis] for p in points}) for axis in (0,1))
+        if not crs or min(len(xs),len(ys))<2:
+            raise ValueError('Raster export requires projected CRS WKT and at least two rows and columns')
+        step = min(b-a for axis in (xs,ys) for a,b in zip(axis,axis[1:]))
+        if any(not math.isclose((v-axis[0])/step,round((v-axis[0])/step),abs_tol=1e-7)
+               for axis in (xs,ys) for v in axis):
+            raise ValueError('Raster maps require a regular square-cell grid')
+        nx,ny = (round((axis[-1]-axis[0])/step)+1 for axis in (xs,ys))
+        indexes = {(round((x-xs[0])/step),round((y-ys[0])/step)):i
+                   for i,(x,y,_) in enumerate(points)}
+
+        def write_raster(name,values):
+            path = destination/(name+'.asc')
+            with path.open('w',encoding='ascii') as stream:
+                stream.write(f'NCOLS {nx}\nNROWS {ny}\nXLLCENTER {xs[0]+x0}\n'
+                             f'YLLCENTER {ys[0]+y0}\nCELLSIZE {step}\nNODATA_VALUE -9999\n')
+                for row in reversed(range(ny)):
+                    data = (values[indexes[col,row]] if (col,row) in indexes else None for col in range(nx))
+                    stream.write(' '.join(str(-9999 if v is None else int(v) if isinstance(v,bool) else v)
+                                          for v in data)+'\n')
+            path.with_suffix('.prj').write_text(crs,encoding='utf-8')
+
+        for key in ('weighted_gdop','visible_views','occluded_views','gsd_m'):
+            write_raster(key,[cell[key] for cell in comparison['cells']])
+        for method,entry in comparison['methods'].items():
+            for key,values in entry.get('maps',{}).items():
+                write_raster(method+'_'+key,values)
