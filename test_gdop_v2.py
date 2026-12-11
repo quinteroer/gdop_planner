@@ -76,6 +76,25 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(len(data['methods']),6)
         self.assertTrue(all(v['status']=='infeasible' for v in data['methods'].values()))
 
+    def test_observability_objective_respects_route_budget(self):
+        request_test = test_planner_request.RequestTests()
+        request_test.setUp()
+        request = request_test.request
+        request.update(comparison={}, searchBudget=40)
+        request['limits']['priority'] = 'observability'
+        result = plan_request(request)
+        diagnostics = result['diagnostics']
+        flight = diagnostics['flight_geometry']
+        self.assertGreater(flight['screened_candidates'],1)
+        self.assertLessEqual(diagnostics['evaluated_routes'],40)
+        self.assertLessEqual(result['plan']['distance_m'],flight['distance_limit_m'])
+        baseline = flight['finalists'][0]
+        self.assertEqual(baseline['strategy'],'baseline')
+        self.assertGreaterEqual(result['plan']['comparison']['observable_fraction'],
+                                baseline['observable_fraction'])
+        self.assertEqual(result['plan']['comparison']['unobservable_reasons'],{})
+        json.dumps(result,allow_nan=False)
+
     def test_request_export_and_legacy_contract(self):
         request_test = test_planner_request.RequestTests()
         request_test.setUp()

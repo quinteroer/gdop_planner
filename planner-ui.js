@@ -158,10 +158,25 @@
     const cm=value=>value==null?'—':`${(value*100).toFixed(1)} cm`;
     const winner=data.winner?`${methodNames[data.winner]} ranked first.`:'No method met the comparison placement constraints.';
     $('comparisonSummary').textContent=`${winner} ${data.eligible_count} eligible cells. ${percent(data.observable_fraction)} of cells have usable triangulation geometry. Control radius is ${radius.toFixed(1)} m. Predicted 1-sigma targets are ${cm(h)} horizontal and ${cm(v)} vertical. Shared analysis took ${data.geometry_runtime_s.toFixed(2)} s.`;
+    const reasons={surface_no_data:'missing surface data',ground_under_surface:'ground below the modeled surface',
+      blocked_sightlines:'blocked or unknown sightlines',no_usable_footprint:'outside usable photo footprints',
+      too_few_usable_views:'too few usable views',weak_camera_geometry:'weak camera geometry'};
+    const gaps=Object.entries(data.unobservable_reasons||{}).sort((a,b)=>b[1]-a[1]);
+    const explanation=gaps.map(([reason,n])=>`${n.toLocaleString()} ${reasons[reason]}`).join(' · ');
+    const estimates=data.observable_fraction<.95?' P95 is unavailable when fewer than 95% of cells have estimates.':'';
+    $('observationSummary').textContent=explanation?`Observation gaps · ${explanation}.${estimates}`:'';
+    const flight=searchReport.flight_geometry;
+    $('flightGeometrySummary').hidden=!flight;
+    if(flight){
+      const strategy={baseline:'the baseline route',single_grid:'a single grid',crosshatch:'a crosshatch',
+        sparse_crosshatch:'a sparse crosshatch'};
+      const baseline=flight.finalists[0];
+      $('flightGeometrySummary').textContent=`Flight search selected ${strategy[flight.selected_strategy]} from ${flight.screened_candidates} options. Observable cells changed from ${percent(baseline.observable_fraction)} to ${percent(data.observable_fraction)}.`;
+    }
     $('comparisonRows').replaceChildren(...[...data.ranking,...Object.keys(data.methods).filter(id=>!data.ranking.includes(id))].map(id=>{
       const entry=data.methods[id],m=entry.metrics||{},row=document.createElement('tr');
       for(const value of [entry.rank??'—',methodNames[id],m.coverage_fraction==null?entry.reason:percent(m.coverage_fraction),
-        percent(m.target_fraction),cm(m.horizontal_p95_m),cm(m.vertical_p95_m),`${entry.runtime_s.toFixed(3)} s`]){
+        percent(data.observable_fraction),percent(m.target_fraction),cm(m.horizontal_p95_m),cm(m.vertical_p95_m),`${entry.runtime_s.toFixed(3)} s`]){
         const td=document.createElement('td');td.textContent=value;row.append(td);
       }
       return row;
@@ -302,7 +317,7 @@
   $('exportComparisonCells').addEventListener('click',()=>{
     if(!plan?.comparison)return;
     const {origin_m:[x,y]}=coordinates(),c=plan.comparison;
-    const shared=['weighted_gdop','visible_views','occluded_views','marker_views','gsd_m','slope_deg','eligible'];
+    const shared=['weighted_gdop','visible_views','occluded_views','marker_views','gsd_m','slope_deg','eligible','observable','unobservable_reason'];
     const fields=['nearest_gcp_m','horizontal_sigma_m','vertical_sigma_m','within_targets','control_covered'];
     const rows=[['method','x_m','y_m','z_m',...shared,'selected',...fields].join(',')];
     for(const [id,entry] of Object.entries(c.methods)){

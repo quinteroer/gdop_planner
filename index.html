@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Flight & GCP Planner</title><link rel="stylesheet" href="planner.css?v=gdop-v2">
-  <script defer src="sites.js?v=gdop-v2"></script><script defer src="optimizer.js?v=gdop-v2"></script><script defer src="capture-planning.js?v=gdop-v2"></script><script defer src="app-model.js?v=gdop-v2"></script><script defer src="gcp-network.js?v=gdop-v2"></script><script defer src="python-planner.js?v=gdop-v2"></script><script defer src="gdop-heatmap.js?v=gdop-v2"></script><script defer src="mesh-surface.js?v=gdop-v2"></script><script defer src="terrain-view.js?v=gdop-v2"></script><script defer src="orbit-recorder.js?v=gdop-v2"></script><script defer src="search-playback.js?v=gdop-v2"></script><script defer src="planner-ui.js?v=gdop-v2"></script>
+  <title>Flight & GCP Planner</title><link rel="stylesheet" href="planner.css?v=gdop-v2-flight">
+  <script defer src="sites.js?v=gdop-v2-flight"></script><script defer src="optimizer.js?v=gdop-v2-flight"></script><script defer src="capture-planning.js?v=gdop-v2-flight"></script><script defer src="app-model.js?v=gdop-v2-flight"></script><script defer src="gcp-network.js?v=gdop-v2-flight"></script><script defer src="python-planner.js?v=gdop-v2-flight"></script><script defer src="gdop-heatmap.js?v=gdop-v2-flight"></script><script defer src="mesh-surface.js?v=gdop-v2-flight"></script><script defer src="terrain-view.js?v=gdop-v2-flight"></script><script defer src="orbit-recorder.js?v=gdop-v2-flight"></script><script defer src="search-playback.js?v=gdop-v2-flight"></script><script defer src="planner-ui.js?v=gdop-v2-flight"></script>
 </head>
 <body>
   <header class="app-header">
@@ -38,7 +38,7 @@
             <h3>Flight limits</h3>
             <div class="field-pair"><div><label for="minAltitude">Min. height <span>m</span></label><input id="minAltitude" type="number" value="15" min="10" max="200" required></div><div><label for="maxAltitude">Max. height <span>m</span></label><input id="maxAltitude" type="number" value="60" min="10" max="200" required></div></div><p class="hint">Heights are above the site's reference elevation.</p>
             <div class="field-pair"><div><label for="minClearance">Clearance <span>m</span></label><input id="minClearance" type="number" value="15" min="1" max="200" required></div><div><label for="maxSpeed">Max. speed <span>m/s</span></label><input id="maxSpeed" type="number" value="5" min="0.3" max="16" step="0.1" required></div></div>
-            <label for="priority">Optimize for</label><select id="priority"><option value="distance">Shortest flight distance</option><option value="gcp_count">Fewest GCPs, then distance</option><option value="time">Shortest estimated flight time</option><option value="height">Lowest flight height</option></select>
+            <label for="priority">Optimize for</label><select id="priority"><option value="distance">Shortest flight distance</option><option value="observability">Improve observable terrain</option><option value="gcp_count">Fewest GCPs, then distance</option><option value="time">Shortest estimated flight time</option><option value="height">Lowest flight height</option></select>
             <div class="field-pair"><div><label for="turnRadius">Corner rounding <span>m</span></label><input id="turnRadius" type="number" value="5" min="0" max="50" step="1" required></div><div><label for="searchBudget">Route checks per height</label><input id="searchBudget" type="number" value="120" min="20" max="2000" step="20" required></div></div>
             <p class="hint">Midpoint tours and rounded turns are accepted when coverage passes. More route checks allow a longer search.</p>
             <h3>GCP research options</h3>
@@ -92,13 +92,13 @@
         <p id="planSummary" class="plan-summary">Set your requirements and select Find best plan to compare routes.</p>
         <section id="comparisonPanel" class="result-details" hidden>
           <h3>GCP network comparison</h3>
-          <p id="comparisonSummary" class="hint"></p>
+          <p id="comparisonSummary" class="hint"></p><p id="observationSummary" class="hint"></p><p id="flightGeometrySummary" class="hint" hidden></p>
           <div class="field-pair">
             <div><label for="comparisonMethod">Display GCP network</label><select id="comparisonMethod"></select></div>
             <div><label for="comparisonMap">Heatmap layer</label><select id="comparisonMap"><option value="weighted_gdop">Weighted GDOP</option><option value="visible_views">Usable camera views</option><option value="occluded_views">Occluded camera views</option><option value="gsd_m">Best GSD</option><option value="nearest_gcp_m">Distance to control</option><option value="horizontal_sigma_m">Horizontal uncertainty</option><option value="vertical_sigma_m">Vertical uncertainty</option><option value="within_targets">Accuracy targets</option></select></div>
           </div>
           <div class="button-pair"><button id="exportComparison" class="secondary" type="button">Download comparison JSON</button><button id="exportComparisonCells" class="secondary" type="button">Download cell maps CSV</button></div>
-          <div class="table-scroll"><table><thead><tr><th>Rank</th><th>Method</th><th>Control coverage</th><th>Meets targets</th><th>Horizontal P95</th><th>Vertical P95</th><th>Network time</th></tr></thead><tbody id="comparisonRows"></tbody></table></div>
+          <div class="table-scroll"><table><thead><tr><th>Rank</th><th>Method</th><th>Within GCP distance</th><th>Observable cells</th><th>Meets targets</th><th>Horizontal P95</th><th>Vertical P95</th><th>Network time</th></tr></thead><tbody id="comparisonRows"></tbody></table></div>
         </section>
         <details id="planDetails" class="result-details" hidden><summary>View plan details</summary><dl id="planMetrics"></dl><h3>GCP coordinates</h3><p id="coordinateInfo" class="hint"></p><div class="table-scroll"><table><thead><tr><th>GCP</th><th>Easting / X (m)</th><th>Northing / Y (m)</th><th>Elevation (m)</th></tr></thead><tbody id="gcpRows"></tbody></table></div><p class="hint">Python evaluates midpoint tours, waypoint changes and rounded turns. The flight search uses the original GDOP baseline. The comparison evaluates six networks on the accepted flight. The geometric search returns the shortest accepted candidate it finds. Rounded turns are geometric estimates.</p></details>
       </section>

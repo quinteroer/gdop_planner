@@ -144,6 +144,46 @@ under Advanced settings or as `refine=True`, `monte_carlo=True`, and
 swap shortlists are bounded. A method can report infeasible when its heuristic
 cannot fill the requested budget under the placement constraints.
 
+### Flight path optimization
+
+**Improve observable terrain** compares the shortest accepted route with the
+two single-grid orientations, full crosshatches, and sparse crosshatches.
+Candidates go through the existing flight, capture and placement checks. The
+distance limit defaults to 1.6 times the shortest accepted route found in the
+same search. Large surveys use a sample to shortlist routes, then evaluate the
+baseline and the best four alternatives on every cell. The route comparison
+prioritizes the observable fraction, then the fraction meeting both local
+triangulation targets, then mean normalized uncertainty and route length.
+The GCP comparison evaluates network uncertainty separately after flight
+selection. The JSON cell output identifies missing surface data, covered ground,
+blocked sightlines, insufficient views, and weak geometry.
+
+For a terrain point q and a feasible camera pose c, the information contribution
+is J(q,c)^T R^-1 J(q,c), where J is the pinhole projection Jacobian and R is the
+image-noise covariance. Sum these contributions only for clear, in-frame views.
+Rank-deficient sums indicate unobservable points. Where the sum is invertible,
+its inverse estimates the local coordinate covariance. Perpendicular and
+oblique views can improve this matrix by adding camera-to-target directions
+different from those in the original pass.
+
+A next step for flight optimization is to build a graph of feasible strip or
+viewpoint segments and choose supplemental segments by marginal information
+gain per added flight second. An example reward is the sum across terrain cells
+of log det(I(q) + epsilon identity), where I is the cumulative camera
+information matrix. A separate coverage term would prioritize cells that
+transition from unobservable to observable. Recompute marginal gain after
+adding each segment and enforce flight distance, photo count, clearance and
+camera-angle constraints. Rejoining strips, terrain-following and changing
+gimbal pitch require explicit path and camera-pose models.
+
+Roberts et al. demonstrate budgeted, visibility-aware route optimization for
+aerial reconstruction. Nesbit and Hugenholtz compare oblique and nadir capture
+designs against terrestrial laser scanning in high-relief terrain. The current
+flight objective tests fixed-nadir grid patterns. Oblique and terrain-following
+planning are research extensions.
+[Roberts et al.](https://graphics.stanford.edu/papers/aerial_scanning/)
+[Nesbit and Hugenholtz](https://www.mdpi.com/2072-4292/11/3/239)
+
 ## Algorithm and limits
 
 The pre-flight GDOP formula and fixed-count placement ranking follow Sharma et al., *GDOP-Based GCP Optimization for UAV Photogrammetry*, Section II-A equations 1–3 and II-B. Unit camera-to-point directions form A and the score is sqrt(trace(inverse(A transpose A))). The selector takes the lowest finite point scores, with the requested minimum spacing. Setting `min_gcp_spacing=0` gives the paper's unconstrained ranking on the supplied candidate set.

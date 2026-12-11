@@ -137,13 +137,16 @@ def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None,
         bins.setdefault(key,[]).append(position)
     records = []
     for point in points:
-        buried = False
+        target_status = None
         if terrain_at is not None:
             surface=terrain_at(point[0],point[1])
             # A height field models cover as opaque above the ground target.
             # Such a target contributes no camera observation rows to A.
-            buried = surface is None or not math.isfinite(surface) or surface>point[2]+occlusion_tolerance
-            if buried and not cell_geometry:
+            if surface is None or not math.isfinite(surface):
+                target_status = 'surface_no_data'
+            elif surface > point[2]+occlusion_tolerance:
+                target_status = 'ground_under_surface'
+            if target_status and not cell_geometry:
                 records.append({'gdop':math.inf,'views':0,'view_spread_deg':0.0})
                 if requirements is not None:
                     return None
@@ -160,7 +163,7 @@ def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None,
             across, along = dx*cosine - dy*sine, dx*sine + dy*cosine
             if height <= 0 or abs(across) > height*width_per_height/2 + 1e-8 or abs(along) > height*height_per_height/2 + 1e-8:
                 continue
-            if buried:
+            if target_status:
                 occluded += 1
                 continue
             if terrain_at is not None and cell_geometry and hasattr(terrain_at, 'ray_blocked'):
@@ -196,7 +199,7 @@ def _analyze(points, cameras, camera, terrain_at, ray_step, requirements=None,
         records.append({'gdop': gdop(point, visible), 'views': len(visible),
                         'view_spread_deg': math.degrees(math.acos(max(-1, min(1, min_dot))))})
         if cell_geometry:
-            records[-1].update(cameras=visible, occluded=occluded)
+            records[-1].update(cameras=visible, occluded=occluded, target_status=target_status)
         if include_geometry:
             records[-1]['cameras'] = visible
             records[-1]['matrix'] = [[sum(u[i]*u[j] for u in directions) for j in range(3)] for i in range(3)]
@@ -247,7 +250,7 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
              path_step=2.0, improvement_passes=2, objective="distance",
              max_route_evaluations=None, on_progress=None,
              gcp_allowed=None, surface_at=None, use_sample_bounds=False,
-             comparison=None):
+             comparison=None, quality_distance_factor=1.6):
     """Return {'plan': dict or None, 'diagnostics': dict}.
 
     All coordinates and distances are local metres. Camera defaults model the
@@ -259,6 +262,9 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
     gcp_count is a fixed integer or inclusive (minimum, maximum) range.
     The default objective is total route distance including supplied start/end.
     Set objective="gcp_count" to prioritize fewest accepted GCPs, then distance.
+    Set objective="observability" to screen grid and crosshatch alternatives
+    by surface-aware camera geometry, subject to quality_distance_factor times
+    the shortest accepted route distance.
     max_gcp_distance defaults to survey diagonal / 3. Boundary clips the imaging
     area. flight_boundary is a separate simple polygon that confines aircraft.
     No-fly holes are unsupported. terrain_at(x,y) returns elevation or None for
@@ -283,11 +289,17 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
     flight/GCP output fields retain their route-search meaning.
     The result has no launch, landing, battery or wind model.
     """
-    if objective not in ('distance', 'gcp_count', 'time', 'height'):
-        raise ValueError('objective must be distance, gcp_count, time or height')
+    if objective not in ('distance', 'gcp_count', 'time', 'height', 'observability'):
+        raise ValueError('Unknown flight objective')
+    if not math.isfinite(quality_distance_factor) or quality_distance_factor < 1:
+        raise ValueError('quality_distance_factor must be at least one')
+    quality_search = objective == 'observability'
+    quality_candidates = []
+    quality_report = None
     def rank(plan):
         primary = {'distance':plan['distance_m'], 'gcp_count':plan['gcp_count'],
-                   'time':plan['time_s'], 'height':plan['altitude_m']}[objective]
+                   'time':plan['time_s'], 'height':plan['altitude_m'],
+                   'observability':plan['distance_m']}[objective]
         return (primary, plan['distance_m'], plan['gcp_count'])
     points = [tuple(float(v) for v in p) for p in points]
     if not points or any(len(p) != 3 or not all(math.isfinite(v) for v in p) for p in points):
@@ -598,6 +610,25 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
                         trial = evaluate(tour,0)
                         if trial is not None:
                             candidates.append((tour,trial,midpoint_nodes))
+        if quality_search:
+            quality_candidates.extend(('single_grid',plan) for _,plan,midpoints in candidates if not midpoints)
+            # Supplement the primary grid with a complete or sparse set of
+            # perpendicular strips. Preserve transit endpoints and use the
+            # existing flight and capture checks for every resulting route.
+            first,second = (grid[int(start is not None):len(grid)-int(end is not None)] for grid in grids)
+            if first and second:
+                cross = [p for i,p in enumerate(second) if (i//2)%2==0]
+                for name,primary,supplement in (('crosshatch',first,second),
+                                                 ('crosshatch',second,first),
+                                                 ('sparse_crosshatch',first,cross),
+                                                 ('sparse_crosshatch',second,
+                                                  [p for i,p in enumerate(first) if (i//2)%2==0])):
+                    supplement = min((supplement,supplement[::-1]),
+                                     key=lambda line:travel(primary[-1],line[0]))
+                    nodes = ([tuple(start)] if start is not None else []) + primary + supplement + ([tuple(end)] if end is not None else [])
+                    alternative = evaluate(nodes,turn_radius)
+                    if alternative is not None:
+                        quality_candidates.append((name,alternative))
         candidates.sort(key=lambda candidate:rank(candidate[1]))
         for candidate_index,(nodes,seed,midpoint_nodes) in enumerate(candidates):
             # Reserve work for every feasible alternative instead of letting the
@@ -672,6 +703,19 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             current['midpoints_retained_as_waypoints'] = [p for p in midpoint_nodes if p in current['waypoints']]
             if best is None or rank(current) < rank(best):
                 best = current
+    if best is not None and quality_search:
+        settings = comparison or {}
+        quality_terrain = settings.get('terrain_at') or terrain_at or _sample_surface(terrain_points)
+        best, quality_report = _rank_flight_geometry(
+            best,quality_candidates,points,cam,quality_terrain,surface_at,path_step,
+            settings,quality_distance_factor)
+        if 'gcp_pair_midpoints' not in best:
+            midpoints = [tuple((a[k]+b[k])/2 for k in range(2))
+                         for a,b in combinations(best['gcps'],2)]
+            best.update(gcp_pair_midpoints=midpoints, midpoints_considered=[],
+                        midpoints_retained_as_waypoints=[], midpoint_passage=[
+                            {'point':p,'nearest_path_sample_m':min(_distance(p,q) for q in best['path'])}
+                            for p in midpoints])
     if best is not None:
         best['analysis'] = _analyze(points,best['cams'],cam,terrain_at,path_step)
         if comparison is not None:
@@ -686,8 +730,10 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
                 surface_at=surface_at, allowed=placement_allowed,
                 spacing=min_gcp_spacing, **options)
     return {'plan':best,'points':points,'diagnostics':{'evaluated_routes':evaluated,'rejections':dict(failures),
-            'optimality':'Shortest accepted candidate found by bounded geometric search',
+            'optimality':('Best scored finalist found by bounded flight geometry search' if quality_search
+                          else 'Shortest accepted candidate found by bounded geometric search'),
             'objective':objective,
+            **({'flight_geometry':quality_report} if quality_report is not None else {}),
             'evaluation_budget_per_altitude':max_route_evaluations,
             'shortest_grid_seed_m':min(seed_distances) if seed_distances else None,
             'midpoint_routes_attempted':midpoint_trials,
@@ -858,7 +904,16 @@ def _cell_measurements(points, cameras, camera, terrain, surface, ray_step,
             for row in (row_u,row_v):
                 _outer_add(image_info,row,1/image_noise**2)
         weighted, local = _covariance(direction_info), _covariance(image_info)
+        reason = record.get('target_status')
+        if local is None and reason is None:
+            if not record.get('cameras'):
+                reason = 'blocked_sightlines' if record.get('occluded') else 'no_usable_footprint'
+            elif views < 2:
+                reason = 'too_few_usable_views'
+            else:
+                reason = 'weak_camera_geometry'
         yield {
+            'unobservable_reason':reason,
             'weighted_gdop': math.sqrt(sum(weighted[i][i] for i in range(3))) if weighted else None,
             'visible_views': views, 'occluded_views': record.get('occluded',0),
             'marker_views': marker_views, 'gsd_m': gsd if math.isfinite(gsd) else None,
@@ -867,6 +922,59 @@ def _cell_measurements(points, cameras, camera, terrain, surface, ray_step,
             'local_variance_m2': [local[i][i] for i in range(3)] if local else None,
             'legacy_gdop': record['gdop'] if math.isfinite(record['gdop']) else None,
         }
+
+
+def _rank_flight_geometry(baseline, alternatives, points, camera, terrain, surface,
+                          ray_step, settings, distance_factor):
+    """Screen route candidates cheaply and verify finalists over every cell."""
+    distance_limit = baseline['distance_m'] * distance_factor
+    seen = {tuple(baseline['cams'])}
+    candidates = [('baseline',baseline)]
+    for name,plan in alternatives:
+        key = tuple(plan['cams'])
+        if plan['distance_m'] <= distance_limit and key not in seen:
+            candidates.append((name,plan))
+            seen.add(key)
+
+    def measure(plan, samples):
+        cells = _cell_measurements(samples,plan['cams'],camera,terrain,surface or terrain,ray_step,
+                                   plan['altitude_m'],settings.get('image_noise',.5),
+                                   math.cos(math.radians(settings.get('max_incidence',60.))),
+                                   settings.get('marker_size',.25))
+        count,pass_count = 0,0
+        horizontal = settings.get('horizontal_target',.05)
+        vertical = settings.get('vertical_target',.10)
+        penalty = 0.
+        for cell in cells:
+            variance = cell['local_variance_m2']
+            if variance is not None:
+                ratio = max(math.sqrt(variance[0]+variance[1])/horizontal,
+                            math.sqrt(variance[2])/vertical)
+                count += 1
+                pass_count += ratio <= 1
+                penalty += min(ratio,10.)
+        return {'observable_fraction':count/len(samples),'local_target_fraction':pass_count/len(samples),
+                'mean_normalized_uncertainty':penalty/count if count else None,
+                'distance_m':plan['distance_m'],'photos':len(plan['cams'])}
+
+    def score(row):
+        return (-row['observable_fraction'],-row['local_target_fraction'],
+                row['mean_normalized_uncertainty'] if row['mean_normalized_uncertainty'] is not None else math.inf,
+                row['distance_m'])
+
+    stride = max(1,math.ceil(len(points)/384))
+    samples = points[::stride]
+    if stride > 1:
+        ranked = sorted(candidates[1:],key=lambda entry:score(measure(entry[1],samples)))
+        finalists = candidates[:1]+ranked[:4]
+    else:
+        finalists = candidates
+    evaluated = [(name,plan,measure(plan,points)) for name,plan in finalists]
+    winner,plan,_ = min(evaluated,key=lambda entry:score(entry[2]))
+    return plan, {'selected_strategy':winner,'distance_limit_m':distance_limit,
+                  'screened_candidates':len(candidates),
+                  'finalists':[{'strategy':name,'altitude_m':p['altitude_m'],**row}
+                               for name,p,row in evaluated]}
 
 
 def _place_network(method, points, coords, candidates, edge_distance, count, spacing,
@@ -1176,6 +1284,8 @@ def compare_gcps(points, cameras, *, camera=None, terrain_at=None, surface_at=No
             'winner':ranking[0] if ranking else None,'eligible_count':len(candidates),
             'geometry_runtime_s':geometry_seconds,
             'observable_fraction':sum(cell['observable'] for cell in cells)/len(cells),
+            'unobservable_reasons':dict(Counter(cell['unobservable_reason'] for cell in cells
+                                                if cell['unobservable_reason'])),
             'terrain_mode':'surface' if surface_at else 'terrain' if terrain else 'none',
             'ray_method':'cell traversal' if hasattr(surface_at or terrain,'ray_blocked')
                          else 'sampled height callback' if surface_at or terrain else 'none',
@@ -1247,7 +1357,7 @@ def export_gcp_comparison(result, destination, *, origin=(0.,0.), crs=None,
     metadata = dict(origin_m=origin,crs=crs,vertical_datum=vertical_datum)
     with (destination/'gcp-comparison.json').open('w',encoding='utf-8') as stream:
         json.dump(dict(points=points,coordinates=metadata,comparison=comparison),stream,allow_nan=False)
-    shared = ('weighted_gdop','visible_views','occluded_views','marker_views','gsd_m','slope_deg','eligible')
+    shared = ('weighted_gdop','visible_views','occluded_views','marker_views','gsd_m','slope_deg','eligible','observable','unobservable_reason')
     fields = ('nearest_gcp_m','horizontal_sigma_m','vertical_sigma_m','within_targets','control_covered')
     with (destination/'gcp-comparison-cells.csv').open('w',encoding='utf-8',newline='') as stream:
         writer = csv.writer(stream)
