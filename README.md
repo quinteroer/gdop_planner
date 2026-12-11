@@ -180,11 +180,44 @@ gimbal pitch require explicit path and camera-pose models.
 
 Roberts et al. demonstrate budgeted, visibility-aware route optimization for
 aerial reconstruction. Nesbit and Hugenholtz compare oblique and nadir capture
-designs against terrestrial laser scanning in high-relief terrain. The current
-flight objective tests fixed-nadir grid patterns. Oblique and terrain-following
-planning are research extensions.
+designs against terrestrial laser scanning in high-relief terrain. The grid and crosshatch objective uses fixed-nadir photos. Terrain-following
+planning remains a research extension.
 [Roberts et al.](https://graphics.stanford.edu/papers/aerial_scanning/)
 [Nesbit and Hugenholtz](https://www.mdpi.com/2072-4292/11/3/239)
+
+### Oblique supplemental pass
+
+Enable **Evaluate an oblique photo pass** in Advanced settings, or call
+`optimize(..., oblique_pass=True, oblique_tilt=25, oblique_distance_factor=1.6)`
+from the existing standalone ArcGIS script. The options are independent of the
+main route objective. A candidate keeps every original photo and adds an
+inward-looking strip from a point on the baseline, including transit to the
+strip and return to the same point before resuming the original route. The
+search clips strips to contiguous sections with verified terrain clearance. It checks the existing flight
+boundary, sampled DEM and known DSM clearance, distance and photo budgets, and
+minimum capture spacing. The projection uses heading and tilt, and camera
+observations outside the incidence and GSD limits contribute no information.
+The supplemental time estimate uses traveled distance and planned flight speed,
+with no aircraft turning or gimbal settling time added.
+
+The comparison keeps the baseline GCP positions fixed across candidates.
+For each cell with a prediction, loss is the larger of horizontal uncertainty
+divided by its target and vertical uncertainty divided by its target, capped at
+2. A cell without a prediction receives a loss of 2. The score is the reduction
+in mean loss per added flight second. The report also gives target coverage and
+mean horizontal and vertical uncertainty on cells observable in the baseline.
+The highest positive scoring feasible strip is selected. A flight with no
+positive candidate keeps its original route. The six-network comparison then
+uses the selected flight poses.
+
+The return object keeps XYZ arrays in `plan['cams']`. If a strip is selected,
+`plan['capture_poses']` stores nadir XYZ and oblique XYZ/heading/tilt records,
+and `plan['capture_distances_m']` stores actual capture positions along the
+flight by arc length. Heading is clockwise from north and tilt is measured
+from nadir. Flight CSV exports use the existing heading and tilt columns.
+The JSON comparison includes the baseline, all strip trials, and selected
+strip. Script tools can inspect `result['diagnostics']['oblique_pass']`
+without enabling the six-network comparison.
 
 ## Algorithm and limits
 

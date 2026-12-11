@@ -59,5 +59,8 @@ def plan_request(payload, on_progress=None):
         exclusions=payload.get('exclusions',()),terrain_at=terrain_at if payload.get('checkTerrain') else None,
         turn_radius=payload.get('turnRadius',5),
         max_route_evaluations=payload.get('searchBudget',120),
-        objective=limits['priority'],on_progress=on_progress,
+                objective=limits['priority'],on_progress=on_progress,
+        oblique_pass=payload.get('obliquePass',False),
+        oblique_tilt=payload.get('obliqueTilt',25.),
+        oblique_distance_factor=payload.get('obliqueDistanceFactor',1.6),
         gcp_allowed=gcp_allowed,surface_at=surface_at,use_sample_bounds=True,comparison=comparison)

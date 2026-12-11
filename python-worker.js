@@ -8,7 +8,7 @@ async function initialize() {
       importScripts(indexURL+'pyodide.js');
       const python=await loadPyodide({indexURL});
       for (const name of ['drone_optimizer.py','planner_request.py']) {
-        const response=await fetch(new URL(name+'?v=gdop-v2-flight',self.location.href),{cache:'no-store'});
+        const response=await fetch(new URL(name+'?v=gdop-v2-oblique',self.location.href),{cache:'no-store'});
         if (!response.ok) throw Error(`Could not load ${name} (${response.status}).`);
         python.FS.writeFile('/home/pyodide/'+name,await response.text());
       }

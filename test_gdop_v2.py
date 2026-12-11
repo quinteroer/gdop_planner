@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from drone_optimizer import compare_gcps, export_gcp_comparison, raster_surface
+from drone_optimizer import _projection, compare_gcps, export_gcp_comparison, raster_surface
 from planner_request import plan_request
 import test_planner_request
 
@@ -95,6 +95,37 @@ class ComparisonTests(unittest.TestCase):
         self.assertGreaterEqual(result['plan']['comparison']['observable_fraction'],
                                 baseline['observable_fraction'])
         self.assertEqual(result['plan']['comparison']['unobservable_reasons'],{})
+        json.dumps(result,allow_nan=False)
+
+    def test_oblique_projection_and_flight_export_metadata(self):
+        tilt = 25.
+        point = (30*math.tan(math.radians(tilt)),0.,0.)
+        (u,v,depth),_ = _projection(point,(0.,0.,30.,90.,tilt),0.)
+        self.assertAlmostEqual(u,0.)
+        self.assertAlmostEqual(v,0.)
+        self.assertGreater(depth,30.)
+
+        request_test = test_planner_request.RequestTests()
+        request_test.setUp()
+        request = request_test.request
+        original = plan_request(request)['plan']
+        result = plan_request({**request,'comparison':{},'obliquePass':True})
+        plan = result['plan']
+        report = result['diagnostics']['oblique_pass']
+        selected = report['selected']
+        self.assertGreater(selected['accuracy_gain_per_s'],0.)
+        self.assertEqual([pose for pose in plan['capture_poses'] if len(pose)==3],original['cams'])
+        self.assertEqual(plan['path'][-1],original['path'][-1])
+        self.assertEqual(len(plan['capture_poses']),len(plan['cams']))
+        self.assertTrue(all(p[4]==tilt for p in plan['capture_poses'] if len(p)==5))
+        self.assertAlmostEqual(plan['time_s']-original['time_s'],selected['added_time_s'])
+        self.assertAlmostEqual(
+            (report['baseline']['accuracy_loss']-selected['accuracy_loss'])/selected['added_time_s'],
+            selected['accuracy_gain_per_s'])
+        self.assertGreaterEqual(selected['observable_fraction'],report['baseline']['observable_fraction'])
+        self.assertLessEqual(selected['vertical_mean_m'],report['baseline']['vertical_mean_m'])
+        self.assertTrue(all(b-a>=plan['capture_spacing_m']-1e-8 for a,b in
+                            zip(plan['capture_distances_m'],plan['capture_distances_m'][1:])))
         json.dumps(result,allow_nan=False)
 
     def test_request_export_and_legacy_contract(self):

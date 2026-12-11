@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Flight & GCP Planner</title><link rel="stylesheet" href="planner.css?v=gdop-v2-flight">
-  <script defer src="sites.js?v=gdop-v2-flight"></script><script defer src="optimizer.js?v=gdop-v2-flight"></script><script defer src="capture-planning.js?v=gdop-v2-flight"></script><script defer src="app-model.js?v=gdop-v2-flight"></script><script defer src="gcp-network.js?v=gdop-v2-flight"></script><script defer src="python-planner.js?v=gdop-v2-flight"></script><script defer src="gdop-heatmap.js?v=gdop-v2-flight"></script><script defer src="mesh-surface.js?v=gdop-v2-flight"></script><script defer src="terrain-view.js?v=gdop-v2-flight"></script><script defer src="orbit-recorder.js?v=gdop-v2-flight"></script><script defer src="search-playback.js?v=gdop-v2-flight"></script><script defer src="planner-ui.js?v=gdop-v2-flight"></script>
+  <title>Flight & GCP Planner</title><link rel="stylesheet" href="planner.css?v=gdop-v2-oblique">
+  <script defer src="sites.js?v=gdop-v2-oblique"></script><script defer src="optimizer.js?v=gdop-v2-oblique"></script><script defer src="capture-planning.js?v=gdop-v2-oblique"></script><script defer src="app-model.js?v=gdop-v2-oblique"></script><script defer src="gcp-network.js?v=gdop-v2-oblique"></script><script defer src="python-planner.js?v=gdop-v2-oblique"></script><script defer src="gdop-heatmap.js?v=gdop-v2-oblique"></script><script defer src="mesh-surface.js?v=gdop-v2-oblique"></script><script defer src="terrain-view.js?v=gdop-v2-oblique"></script><script defer src="orbit-recorder.js?v=gdop-v2-oblique"></script><script defer src="search-playback.js?v=gdop-v2-oblique"></script><script defer src="planner-ui.js?v=gdop-v2-oblique"></script>
 </head>
 <body>
   <header class="app-header">
@@ -41,6 +41,8 @@
             <label for="priority">Optimize for</label><select id="priority"><option value="distance">Shortest flight distance</option><option value="observability">Improve observable terrain</option><option value="gcp_count">Fewest GCPs, then distance</option><option value="time">Shortest estimated flight time</option><option value="height">Lowest flight height</option></select>
             <div class="field-pair"><div><label for="turnRadius">Corner rounding <span>m</span></label><input id="turnRadius" type="number" value="5" min="0" max="50" step="1" required></div><div><label for="searchBudget">Route checks per height</label><input id="searchBudget" type="number" value="120" min="20" max="2000" step="20" required></div></div>
             <p class="hint">Midpoint tours and rounded turns are accepted when coverage passes. More route checks allow a longer search.</p>
+            <h3>Supplemental flight</h3>
+            <label class="check"><input id="obliquePass" type="checkbox"> Evaluate an oblique photo pass</label>
             <h3>GCP research options</h3>
             <label class="check"><input id="comparisonRefine" type="checkbox"> Refine network placement</label>
             <label class="check"><input id="comparisonMonteCarlo" type="checkbox"> Run 100 Monte Carlo trials</label>
@@ -92,7 +94,7 @@
         <p id="planSummary" class="plan-summary">Set your requirements and select Find best plan to compare routes.</p>
         <section id="comparisonPanel" class="result-details" hidden>
           <h3>GCP network comparison</h3>
-          <p id="comparisonSummary" class="hint"></p><p id="observationSummary" class="hint"></p><p id="flightGeometrySummary" class="hint" hidden></p>
+          <p id="comparisonSummary" class="hint"></p><p id="observationSummary" class="hint"></p><p id="flightGeometrySummary" class="hint" hidden></p><p id="obliqueSummary" class="hint" hidden></p>
           <div class="field-pair">
             <div><label for="comparisonMethod">Display GCP network</label><select id="comparisonMethod"></select></div>
             <div><label for="comparisonMap">Heatmap layer</label><select id="comparisonMap"><option value="weighted_gdop">Weighted GDOP</option><option value="visible_views">Usable camera views</option><option value="occluded_views">Occluded camera views</option><option value="gsd_m">Best GSD</option><option value="nearest_gcp_m">Distance to control</option><option value="horizontal_sigma_m">Horizontal uncertainty</option><option value="vertical_sigma_m">Vertical uncertainty</option><option value="within_targets">Accuracy targets</option></select></div>

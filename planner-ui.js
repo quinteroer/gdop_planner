@@ -99,6 +99,7 @@
         gcpMode:$('gcpMode').value,minGcps:number('minGcps'),
         maxGcpDistance:$('gcpMode').value==='optimize'&&$('maxGcpDistance').value.trim()?number('maxGcpDistance'):null,
         turnRadius:number('turnRadius'),searchBudget:number('searchBudget'),
+        obliquePass:$('obliquePass').checked,
         comparison:{refine:$('comparisonRefine').checked,monte_carlo:$('comparisonMonteCarlo').checked,
           sensitivity:$('comparisonSensitivity').checked},
         checkTerrain:$('terrainSight').checked,
@@ -172,6 +173,16 @@
         sparse_crosshatch:'a sparse crosshatch'};
       const baseline=flight.finalists[0];
       $('flightGeometrySummary').textContent=`Flight search selected ${strategy[flight.selected_strategy]} from ${flight.screened_candidates} options. Observable cells changed from ${percent(baseline.observable_fraction)} to ${percent(data.observable_fraction)}.`;
+    }
+    const oblique=searchReport.oblique_pass,selected=oblique?.selected;
+    const preciseCm=value=>value==null?'unavailable':`${(value*100).toFixed(2)} cm`;
+    $('obliqueSummary').hidden=!oblique;
+    if(oblique){
+      $('obliqueSummary').textContent=selected
+        ?`Oblique pass · ${selected.side} strip at ${selected.tilt_from_nadir_deg}° from nadir. Adds ${selected.added_time_s.toFixed(0)} s and ${selected.added_photos} photos. Fixed-control target coverage ${percent(oblique.baseline.target_fraction)} to ${percent(selected.target_fraction)}. Mean predicted vertical uncertainty on common observable cells ${preciseCm(oblique.baseline.vertical_mean_m)} to ${preciseCm(selected.vertical_mean_m)}. Accuracy gain ${selected.accuracy_gain_per_s.toExponential(2)} normalized loss per added second.`
+        :oblique.candidates.some(candidate=>candidate.status==='compared')
+          ?'Oblique pass · The original flight was retained. No scored strip improved predicted accuracy.'
+          :'Oblique pass · The original flight was retained. No candidate satisfied the terrain, connection, and capture constraints.';
     }
     $('comparisonRows').replaceChildren(...[...data.ranking,...Object.keys(data.methods).filter(id=>!data.ranking.includes(id))].map(id=>{
       const entry=data.methods[id],m=entry.metrics||{},row=document.createElement('tr');
@@ -311,7 +322,7 @@
   function exportCsv(rows,name){download(rows.join('\n'),name+'.csv','text/csv');}
   $('exportComparison').addEventListener('click',()=>{
     if(!plan?.comparison)return;
-    download(JSON.stringify({coordinates:coordinates(),points:plan.points,comparison:plan.comparison}),
+    download(JSON.stringify({coordinates:coordinates(),points:plan.points,comparison:plan.comparison,oblique_pass:plan.diagnostics.oblique_pass}),
       'gcp-comparison.json','application/json');
   });
   $('exportComparisonCells').addEventListener('click',()=>{
@@ -332,9 +343,9 @@
     plan.gcps.points.forEach((p,i)=>rows.push(['GCP'+(i+1),(p[0]+(site?.west||0)).toFixed(3),(p[1]+(site?.south||0)).toFixed(3),p[2].toFixed(3),plan.gcps.values[i].toFixed(6),site?.crs||'local',site?.verticalDatum||'local'].join(',')));exportCsv(rows,'gcps');
   });
   $('exportFlight').addEventListener('click',()=>{
-    if(!plan)return;const rows=['waypoint_id,capture_photo,easting_m,northing_m,camera_elevation_m,crs,vertical_datum,elapsed_estimate_s,footprint_heading_deg,tilt_from_nadir_deg,speed_mps,photo_interval_s'];let elapsed=0;
-    plan.path.forEach((p,i)=>{const c=p.position;if(i){const prev=plan.path[i-1].position;elapsed+=Math.hypot(c[0]-prev[0],c[1]-prev[1])/plan.route.speed;}
-      rows.push([i+1,p.capture,(c[0]+(site?.west||0)).toFixed(3),(c[1]+(site?.south||0)).toFixed(3),c[2].toFixed(3),site?.crs||'local',site?.verticalDatum||'local',elapsed.toFixed(3),heading(plan.route.axis),0,plan.route.speed.toFixed(3),plan.route.interval].join(','));});exportCsv(rows,'flight');
+    if(!plan)return;const rows=['waypoint_id,capture_photo,easting_m,northing_m,camera_elevation_m,crs,vertical_datum,elapsed_estimate_s,footprint_heading_deg,tilt_from_nadir_deg,speed_mps,photo_interval_s'];
+    plan.path.forEach((p,i)=>{const c=p.position,elapsed=p.distance/plan.route.speed;
+      rows.push([i+1,p.capture,(c[0]+(site?.west||0)).toFixed(3),(c[1]+(site?.south||0)).toFixed(3),c[2].toFixed(3),site?.crs||'local',site?.verticalDatum||'local',elapsed.toFixed(3),p.heading??heading(plan.route.axis),p.tilt??0,plan.route.speed.toFixed(3),plan.route.interval].join(','));});exportCsv(rows,'flight');
   });
   $('view3d').addEventListener('click',()=>setViewMode('3d'));
   $('view2d').addEventListener('click',()=>setViewMode('2d'));
