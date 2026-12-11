@@ -219,6 +219,37 @@ The JSON comparison includes the baseline, all strip trials, and selected
 strip. Script tools can inspect `result['diagnostics']['oblique_pass']`
 without enabling the six-network comparison.
 
+### Spring Run surface recovery
+
+The Spring Run survey offload includes uncompressed LAS tiles inside
+`Spring_Run-Point_Cloud.zip`. With NumPy and Pillow available in the offline
+asset-preparation environment:
+
+```powershell
+python repair_spring_run_surface.py "../Spring Run surface recovery"
+```
+
+The repair preserves existing DSM grid elevations. A NoData cell receives its
+highest measured LAS elevation only when the original survey has points in
+all four quadrants of that cell. The script checks the LAS coordinate system
+and height datum against the planner and checks elevation alignment where the
+two sources overlap. It writes a planner surface-grid JSON and an ArcGIS-ready
+GeoTIFF. The original rasters and the visualizer's shipped site are read-only
+inputs. Use the repaired grid as a `surfaceGrid` override in the request
+adapter or read the GeoTIFF into the existing ArcGIS tool surface input.
+
+In ArcGIS Pro, extract the LAS tiles, create a LAS dataset, and filter out
+noise and withheld points. Use **LAS Dataset To Raster** with **Elevation**,
+**Binning → Maximum**, and **Void Fill → None** to retain only point-supported
+heights. Align the resulting grid horizontally and vertically to the original
+DSM, check the overlap, and replace only original NoData where point support
+is sufficient. Compare the project footprint with the [Virginia LiDAR
+Download map](https://www.arcgis.com/home/item.html?id=9bb678dd241f4c4781d9774e0657a2c4)
+to locate independent point-cloud tiles for any remaining gaps. Confirm
+acquisition date, coverage, density, units and height datum before combining
+surveys. A ground-only DEM cannot establish the height of canopy or buildings.
+[Esri LAS Dataset To Raster documentation](https://pro.arcgis.com/en/pro-app/latest/tool-reference/conversion/las-dataset-to-raster.htm)
+
 ## Algorithm and limits
 
 The pre-flight GDOP formula and fixed-count placement ranking follow Sharma et al., *GDOP-Based GCP Optimization for UAV Photogrammetry*, Section II-A equations 1–3 and II-B. Unit camera-to-point directions form A and the score is sqrt(trace(inverse(A transpose A))). The selector takes the lowest finite point scores, with the requested minimum spacing. Setting `min_gcp_spacing=0` gives the paper's unconstrained ranking on the supplied candidate set.
