@@ -147,7 +147,9 @@ cannot fill the requested budget under the placement constraints.
 ### Flight path optimization
 
 **Improve observable terrain** compares the shortest accepted route with the
-two single-grid orientations, full crosshatches, and sparse crosshatches.
+two single-grid orientations, full crosshatches, and sparse crosshatches. The
+ordinary search keeps its budget. Up to four crosshatch trials per altitude
+are evaluated in addition to that baseline search.
 Candidates go through the existing flight, capture and placement checks. The
 distance limit defaults to 1.6 times the shortest accepted route found in the
 same search. Large surveys use a sample to shortlist routes, then evaluate the

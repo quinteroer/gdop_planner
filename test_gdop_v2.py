@@ -81,15 +81,17 @@ class ComparisonTests(unittest.TestCase):
         request_test.setUp()
         request = request_test.request
         request.update(comparison={}, searchBudget=40)
+        original = plan_request(request)
         request['limits']['priority'] = 'observability'
         result = plan_request(request)
         diagnostics = result['diagnostics']
         flight = diagnostics['flight_geometry']
         self.assertGreater(flight['screened_candidates'],1)
-        self.assertLessEqual(diagnostics['evaluated_routes'],40)
+        self.assertLessEqual(diagnostics['evaluated_routes'],44)
         self.assertLessEqual(result['plan']['distance_m'],flight['distance_limit_m'])
         baseline = flight['finalists'][0]
         self.assertEqual(baseline['strategy'],'baseline')
+        self.assertEqual(baseline['distance_m'],original['plan']['distance_m'])
         self.assertGreaterEqual(result['plan']['comparison']['observable_fraction'],
                                 baseline['observable_fraction'])
         self.assertEqual(result['plan']['comparison']['unobservable_reasons'],{})

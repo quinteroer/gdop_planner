@@ -264,7 +264,8 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
     Set objective="gcp_count" to prioritize fewest accepted GCPs, then distance.
     Set objective="observability" to screen grid and crosshatch alternatives
     by surface-aware camera geometry, subject to quality_distance_factor times
-    the shortest accepted route distance.
+    the shortest accepted route distance. At most four supplemental flight
+    trials per altitude are run beyond the ordinary route-search budget.
     max_gcp_distance defaults to survey diagonal / 3. Boundary clips the imaging
     area. flight_boundary is a separate simple polygon that confines aircraft.
     No-fly holes are unsupported. terrain_at(x,y) returns elevation or None for
@@ -481,13 +482,14 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             failures['speed'] += 1
             continue
 
-        def evaluate(nodes, radius):
+        def evaluate(nodes, radius, *, supplemental=False):
             nonlocal evaluated, altitude_evaluations
-            if ((max_route_evaluations is not None and altitude_evaluations >= max_route_evaluations) or
+            if not supplemental and (
+                    (max_route_evaluations is not None and altitude_evaluations >= max_route_evaluations) or
                     (candidate_limit is not None and altitude_evaluations >= candidate_limit)):
                 return None
             evaluated += 1
-            altitude_evaluations += 1
+            altitude_evaluations += not supplemental
             if on_progress is not None:
                 on_progress({'evaluated_routes':evaluated, 'altitude_m':altitude,
                              'best_distance_m':best['distance_m'] if best else None,
@@ -610,25 +612,6 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
                         trial = evaluate(tour,0)
                         if trial is not None:
                             candidates.append((tour,trial,midpoint_nodes))
-        if quality_search:
-            quality_candidates.extend(('single_grid',plan) for _,plan,midpoints in candidates if not midpoints)
-            # Supplement the primary grid with a complete or sparse set of
-            # perpendicular strips. Preserve transit endpoints and use the
-            # existing flight and capture checks for every resulting route.
-            first,second = (grid[int(start is not None):len(grid)-int(end is not None)] for grid in grids)
-            if first and second:
-                cross = [p for i,p in enumerate(second) if (i//2)%2==0]
-                for name,primary,supplement in (('crosshatch',first,second),
-                                                 ('crosshatch',second,first),
-                                                 ('sparse_crosshatch',first,cross),
-                                                 ('sparse_crosshatch',second,
-                                                  [p for i,p in enumerate(first) if (i//2)%2==0])):
-                    supplement = min((supplement,supplement[::-1]),
-                                     key=lambda line:travel(primary[-1],line[0]))
-                    nodes = ([tuple(start)] if start is not None else []) + primary + supplement + ([tuple(end)] if end is not None else [])
-                    alternative = evaluate(nodes,turn_radius)
-                    if alternative is not None:
-                        quality_candidates.append((name,alternative))
         candidates.sort(key=lambda candidate:rank(candidate[1]))
         for candidate_index,(nodes,seed,midpoint_nodes) in enumerate(candidates):
             # Reserve work for every feasible alternative instead of letting the
@@ -703,6 +686,25 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             current['midpoints_retained_as_waypoints'] = [p for p in midpoint_nodes if p in current['waypoints']]
             if best is None or rank(current) < rank(best):
                 best = current
+        if quality_search:
+            quality_candidates.extend(('single_grid',plan) for _,plan,midpoints in candidates if not midpoints)
+            # Supplement the primary grid with a complete or sparse set of
+            # perpendicular strips. Preserve transit endpoints and use the
+            # existing flight and capture checks for every resulting route.
+            first,second = (grid[int(start is not None):len(grid)-int(end is not None)] for grid in grids)
+            if first and second:
+                cross = [p for i,p in enumerate(second) if (i//2)%2==0]
+                for name,primary,supplement in (('crosshatch',first,second),
+                                                 ('crosshatch',second,first),
+                                                 ('sparse_crosshatch',first,cross),
+                                                 ('sparse_crosshatch',second,
+                                                  [p for i,p in enumerate(first) if (i//2)%2==0])):
+                    supplement = min((supplement,supplement[::-1]),
+                                     key=lambda line:travel(primary[-1],line[0]))
+                    nodes = ([tuple(start)] if start is not None else []) + primary + supplement + ([tuple(end)] if end is not None else [])
+                    alternative = evaluate(nodes,turn_radius,supplemental=True)
+                    if alternative is not None:
+                        quality_candidates.append((name,alternative))
     if best is not None and quality_search:
         settings = comparison or {}
         quality_terrain = settings.get('terrain_at') or terrain_at or _sample_surface(terrain_points)
@@ -735,6 +737,7 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             'objective':objective,
             **({'flight_geometry':quality_report} if quality_report is not None else {}),
             'evaluation_budget_per_altitude':max_route_evaluations,
+            **({'supplemental_budget_per_altitude':4} if quality_search else {}),
             'shortest_grid_seed_m':min(seed_distances) if seed_distances else None,
             'midpoint_routes_attempted':midpoint_trials,
             'terrain_check':'Sampled height callback' if terrain_at else 'Highest supplied terrain sample',
