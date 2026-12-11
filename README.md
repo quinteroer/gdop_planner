@@ -85,35 +85,147 @@ and GCP CSV keep their existing columns. The GCP CSV uses the displayed network.
 
 ### Standalone Python and ArcGIS
 
-Copy or import just `drone_optimizer.py` from the same ArcGIS script tool that
-currently calls `optimize`. The standalone file needs neither a browser nor a
-server. NumPy speeds up large clustering assignments when installed, with a
-standard-library fallback. Existing callers can opt in by passing
-`comparison={}`. Call `compare_gcps(points, cameras, ...)` directly to compare
-networks on a flight that has already been planned.
+Keep `drone_optimizer.py` beside the ArcGIS Pro script-tool wrapper. All
+ArcPy calls belong in the wrapper. The optimizer takes local metric data and
+can run in ordinary Python without ArcPy, a browser, a server, or additional
+required packages. NumPy speeds up large clustering assignments when
+available.
+
+#### Optimizer inputs
+
+Call `optimize(points, width=..., height=..., ...)`. Pass a projected
+coordinate system in metres and a consistent vertical datum for the DTM,
+DSM, GCPs and any boundaries. Subtract the same projected southwest origin
+from every X and Y coordinate and keep Z in datum metres.
+
+| Arguments | What to pass |
+|---|---|
+| `points`, `width`, `height` | Required. Finite `(x, y, z)` DTM samples in local metres and positive survey spans. Samples must lie inside the extents. Use a manageable planning grid for a large source raster. |
+| `terrain_at`, `surface_at`, `gcp_allowed` | Optional callbacks. `terrain_at(x,y)` returns DTM elevation for flight clearance and route visibility. `surface_at(x,y)` returns DSM elevation for cover and comparison visibility. Return `None` for NoData. `gcp_allowed(point)` is an optional hard placement filter. |
+| `ground`, `altitudes` | Reference elevation and iterable of candidate flight heights above it, in metres. Default reference is the lowest sample. Default height is 35 m. |
+| `gcp_count`, `min_gcp_spacing`, `max_gcp_distance` | Fixed count or inclusive count range, minimum spacing in metres, and maximum distance from any evaluated point to its nearest GCP. Defaults are 3–12, 16 m, and one-third of the survey diagonal. |
+| `camera`, `forward_overlap`, `side_overlap` | Camera overrides in a dictionary and overlap fractions. Camera keys are `sensor_width_mm`, `sensor_height_mm`, `focal_length_mm`, `image_width_px`, optional `image_height_px`, `interval_s`, and `heading_deg`. Both overlap defaults are 0.8. |
+| `max_gsd`, `min_clearance`, `min_views`, `min_view_spread`, `max_gdop`, `max_photos` | Quality and capture limits. GSD is in metres per pixel, clearance in metres, and view spread in degrees. |
+| `max_speed`, `min_speed`, `exposure_s`, `blur_pixels` | Speed in m/s, shutter exposure in seconds, and allowable image motion in pixels. |
+| `boundary`, `flight_boundary`, `exclusions`, `start`, `end` | Local XY survey and flight polygons, GCP exclusion dictionaries with `x`, `y` and `radius`, and optional local XY transit endpoints. |
+| `objective`, `max_route_evaluations`, `quality_distance_factor`, `use_sample_bounds` | Choose `distance`, `time`, `height`, `gcp_count`, or `observability`. Set a route-search budget per altitude. The observability objective defaults to a 1.6× distance cap. Sample bounds can seed routes around the known terrain. |
+| `turn_radius`, `path_step`, `improvement_passes`, `on_progress` | Corner trim and path sample spacing in metres, refinement passes, and an optional progress callback that accepts a dictionary. |
+| `comparison` | Leave as `None` for the original flight/GCP result. Pass `{}` to run the six-method comparison on the selected flight. Pass keyword overrides such as `horizontal_target=.05`, `vertical_target=.10`, `image_noise=.5`, or `monte_carlo=True` for research runs. |
+| `oblique_pass`, `oblique_tilt`, `oblique_distance_factor` | Opt in to an added oblique strip. Tilt defaults to 25° from nadir and total distance is capped at 1.6× the baseline by default. |
+
+`raster_surface(elevations, columns, rows, width, height, *, origin=(0,0), source=None)`
+makes a callback from a flat array ordered south to north and west to east.
+Width and height span the outer **cell centers**, and `origin` is the local
+XY location of the southwest **cell center**. Set it independently for a DSM
+whose extent or resolution differs from the DTM. `source` is an optional
+provenance string copied into the result for a DSM.
+
+#### ArcGIS Pro script-tool example
+
+Create a script tool with these parameters in order: DTM (Raster Layer),
+optional DSM (Raster Layer), output folder (Folder), enable oblique pass
+(Boolean), and plan JSON (derived File output). Use single-band elevation
+rasters, preproject them into the same metre-based CRS and vertical datum,
+and retain enough raster coverage for the entire flight. The example uses
+the existing ArcPy raster conversion and only samples the DTM points at
+about 3 m intervals to keep route planning bounded. The callbacks still use
+the source raster cells.
 
 ```python
+import json
+import math
+from pathlib import Path
+from statistics import median
+
+import arcpy
 from drone_optimizer import optimize, raster_surface, export_gcp_comparison
 
-# Reuse the script tool's projected DEM values in metres. Pass raster rows
-# south to north and columns west to east, with None for NoData.
-surface = raster_surface(dem_values, columns, rows, width_m, height_m)
-result = optimize(points, width=width_m, height=height_m, terrain_at=surface,
-                  gcp_count=12, comparison={})
-if result["plan"]:
-    export_gcp_comparison(result, output_folder, origin=(west_m, south_m),
-                          crs=projected_wkt, vertical_datum=height_datum,
-                          raster=True)
+
+def read_heights(raster):
+    rows = arcpy.RasterToNumPyArray(raster, nodata_to_value=-9999)[::-1]
+    if rows.ndim != 2:
+        raise ValueError("Use a single-band elevation raster")
+    return rows
+
+
+def southwest_center(raster):
+    return (raster.extent.XMin + raster.meanCellWidth / 2,
+            raster.extent.YMin + raster.meanCellHeight / 2)
+
+
+def height_callback(raster, data, map_origin, source):
+    rows, cols = data.shape
+    west, south = southwest_center(raster)
+    values = [float(z) if math.isfinite(z) and z != -9999 else None
+              for z in data.flat]
+    return raster_surface(
+        values, cols, rows, (cols - 1) * raster.meanCellWidth,
+        (rows - 1) * raster.meanCellHeight,
+        origin=(west - map_origin[0], south - map_origin[1]), source=source,
+    )
+
+
+dtm = arcpy.Raster(arcpy.GetParameterAsText(0))
+dsm_path = arcpy.GetParameterAsText(1)
+folder = Path(arcpy.GetParameterAsText(2))
+oblique = bool(arcpy.GetParameter(3))
+map_origin = southwest_center(dtm)
+dtm_data = read_heights(dtm)
+rows, cols = dtm_data.shape
+dx, dy = dtm.meanCellWidth, dtm.meanCellHeight
+step_x, step_y = max(1, math.ceil(3 / dx)), max(1, math.ceil(3 / dy))
+sample_cols = sorted(set(range(0, cols, step_x)) | {cols - 1})
+sample_rows = sorted(set(range(0, rows, step_y)) | {rows - 1})
+terrain_at = height_callback(dtm, dtm_data, map_origin, dtm.name)
+points = [(i * dx, j * dy, z) for j in sample_rows for i in sample_cols
+          if (z := terrain_at(i * dx, j * dy)) is not None]
+surface_at = None
+if dsm_path:
+    dsm = arcpy.Raster(dsm_path)
+    surface_at = height_callback(dsm, read_heights(dsm), map_origin, dsm.name)
+
+result = optimize(
+    points, width=(cols - 1) * dx, height=(rows - 1) * dy,
+    ground=median(p[2] for p in points), altitudes=range(35, 66, 5),
+    terrain_at=terrain_at, surface_at=surface_at,
+    gcp_count=(3, 12), max_gsd=.015, max_route_evaluations=25,
+    use_sample_bounds=True, comparison={}, oblique_pass=oblique,
+)
+crs_wkt = dtm.spatialReference.exportToString()
+plan_path = folder / "gdop-plan.json"
+with plan_path.open("w", encoding="utf-8") as stream:
+    json.dump({"origin_m": map_origin, "crs_wkt": crs_wkt, **result},
+              stream, allow_nan=False)
+arcpy.SetParameterAsText(4, str(plan_path))
+if result["plan"] is None:
+    arcpy.AddWarning(f"No route met the supplied limits. See {plan_path} for diagnostics.")
+else:
+    export_gcp_comparison(result, folder, origin=map_origin, crs=crs_wkt)
 ```
 
-Width and height in the example span the outer **cell centers**, and the
-origin is the southwest cell center. The ASCII raster export uses square cells
-and writes WKT projection sidecars. Leave `raster=False` for rectangular grids
-or scattered samples. Pass a `surface_at` callback or second raster to model
-trees and structures when a DSM is available. The terrain and placement inputs
-use the existing metric coordinate and mask contract. For direct comparison,
-pass cells already clipped to the survey and use `boundary` to constrain
-placements and define the perimeter.
+For a Python toolbox (`.pyt`), use the tool's `Parameter` objects inside
+`execute` instead of the script-tool input calls above.
+[ArcPy script-tool parameters](https://pro.arcgis.com/en/pro-app/latest/arcpy/geoprocessing_and_python/setting-script-tool-parameters.htm)
+[ArcPy RasterToNumPyArray](https://pro.arcgis.com/en/pro-app/latest/arcpy/functions/rastertonumpyarray-function.htm)
+
+#### Outputs
+
+| Field | Meaning |
+|---|---|
+| `result["points"]` | Evaluation samples in supplied order after survey-boundary clipping. Use these indices to join comparison arrays or GCP results. |
+| `result["diagnostics"]` | Search counts, rejection reasons, optional surface-source label, and baseline/alternative oblique scores when requested. |
+| `result["plan"]` | `None` when no route met the supplied constraints. Otherwise contains `path` (local XYZ route samples), `cams` (local XYZ capture positions), `gcps` and `gcp_indices` (flight-search baseline GCPs), distance, flight time, speed, and capture spacing. Add back the map origin to XY when creating ArcGIS features. |
+| `plan["comparison"]` | With comparison enabled, contains per-cell geometry, ranks, winner, per-network predictions and maps. Find the winning control positions using `result["points"][i]` for each index in `plan["comparison"]["methods"][winner]["indices"]`. `winner` may be `None`. |
+| `plan["capture_poses"]`, `plan["capture_distances_m"]` | Present when an oblique strip is selected. Each record is either nadir XYZ or oblique XYZ plus heading and tilt. Capture distances are cumulative metres along the route. |
+
+The example writes the complete plan or rejection diagnostics to
+`gdop-plan.json`, then writes `gcp-comparison.json` and
+`gcp-comparison-cells.csv` for a successful plan. For square-cell planner
+maps, `export_gcp_comparison(..., raster=True)` also writes ASCII rasters
+with WKT sidecars. Use the CSV or JSON for rectangular planner grids.
+For a flight you already have, pass the evaluation points and the camera
+poses to `compare_gcps(points, cameras, terrain_at=..., surface_at=...)`
+directly.
 
 The comparison uses raster traversal on supplied grids, or sampled rays for
 arbitrary height callbacks. A bare-earth DEM models terrain occlusion. A DSM
@@ -226,7 +338,7 @@ The Spring Run survey offload includes uncompressed LAS tiles inside
 asset-preparation environment:
 
 ```powershell
-python repair_spring_run_surface.py "../Spring Run surface recovery"
+python repair_spring_run_surface.py "../Spring Run surface recovery" --visualizer-asset
 ```
 
 The repair preserves existing DSM grid elevations. A NoData cell receives its
@@ -234,9 +346,18 @@ highest measured LAS elevation only when the original survey has points in
 all four quadrants of that cell. The script checks the LAS coordinate system
 and height datum against the planner and checks elevation alignment where the
 two sources overlap. It writes a planner surface-grid JSON and an ArcGIS-ready
-GeoTIFF. The original rasters and the visualizer's shipped site are read-only
-inputs. Use the repaired grid as a `surfaceGrid` override in the request
-adapter or read the GeoTIFF into the existing ArcGIS tool surface input.
+GeoTIFF. The visualizer loads a generated patch containing the 945 recovered
+cells by default for Spring Run. Other sites, the original survey files,
+the base `sites.js` data, and the GCP placement mask keep their original
+values. There are still 343 missing DSM cells among the 1,212 evaluation cells.
+Use the GeoTIFF as the ArcGIS script tool's optional DSM input. Omit
+`--visualizer-asset` to generate only the GeoTIFF and JSON.
+
+To reproduce the Spring Run comparison in the visualizer, choose the 48 MP
+camera, a GCP count range of 3–12, 16 m spacing, 35–65 m flight heights,
+1.5 cm/pixel maximum GSD, and the shortest-distance objective. Enable the
+oblique pass and use a route-search budget of 25 per height. The original
+full-resolution GCP placement mask is used with the repaired visibility grid.
 
 In ArcGIS Pro, extract the LAS tiles, create a LAS dataset, and filter out
 noise and withheld points. Use **LAS Dataset To Raster** with **Elevation**,

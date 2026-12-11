@@ -11,7 +11,7 @@
     if(pending)return Promise.reject(Error('A search is already running.'));
     return new Promise((resolve,reject)=>{
       pending={resolve,reject,onProgress};
-      try {worker??=new Worker('python-worker.js?v=gdop-v2-oblique');}
+      try {worker??=new Worker('python-worker.js?v=gdop-v2-surface');}
       catch(error){pending=null;reject(error);return;}
       worker.onmessage=({data})=>{
         if(!pending)return;

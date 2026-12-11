@@ -80,6 +80,8 @@
     $('terrainInfo').textContent=site
       ?`DTM ground elevations ${Math.min(...elevations).toFixed(1)} to ${Math.max(...elevations).toFixed(1)} m · ${site.verticalDatum} · ${site.gridSize} × ${site.gridSize} sampled grid. Gaps indicate missing terrain.`
       :'Custom area uses flat ground at 0 m.';
+    const recovery=site?.surfaceGrid?.gapFill;
+    if(recovery)$('terrainInfo').textContent+=` Spring Run DSM repair filled ${recovery.ground_evaluation_cells_filled} survey cells. ${recovery.ground_surface_no_data_after} still have missing surface data.`;
     $('surveyInfo').textContent=Number.isFinite(width)&&Number.isFinite(height)?`${width.toFixed(0)} × ${height.toFixed(0)} m${site?' · terrain loaded':''}`:'Enter the site dimensions.';
   }
   async function optimize(event){

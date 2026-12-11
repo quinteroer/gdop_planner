@@ -60,6 +60,19 @@ class ComparisonTests(unittest.TestCase):
             grid[row*21+7] = None
         self.assertTrue(ridge.ray_blocked(points[0],camera[0],.05))
 
+    def test_shifted_dsm_grid_and_source(self):
+        values = [0.] * 63
+        for row in range(3):
+            values[row*21+7] = 18.
+        raster = raster_surface(values,21,3,20,20,origin=(91,-5),source='survey DSM')
+        self.assertEqual(raster(98,5),18.)
+        self.assertIsNone(raster(90,5))
+        self.assertTrue(raster.ray_blocked((91,5,0),(111,5,30),.05))
+        data = compare_gcps([(91.,5.,0.)],[(111.,5.,30.)],surface_at=raster,
+                            camera={'focal_length_mm':1.},count=1,max_incidence=80)
+        self.assertEqual(data['surface_source'],'survey DSM')
+        self.assertEqual(data['cells'][0]['occluded_views'],1)
+
     def test_pinhole_uncertainty_scales_with_pixel_noise(self):
         nominal = compare_gcps(self.points,self.cameras)
         noisier = compare_gcps(self.points,self.cameras,image_noise=1.)

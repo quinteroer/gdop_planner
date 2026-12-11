@@ -282,7 +282,7 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
              gcp_allowed=None, surface_at=None, use_sample_bounds=False,
              comparison=None, quality_distance_factor=1.6,
              oblique_pass=False, oblique_tilt=25., oblique_distance_factor=1.6):
-    """Return {'plan': dict or None, 'diagnostics': dict}.
+    """Return {'plan': dict or None, 'points': list, 'diagnostics': dict}.
 
     All coordinates and distances are local metres. Camera defaults model the
     Mini 4 Pro 48 MP ideal footprint (82.1 degree diagonal FOV, 4:3 image,
@@ -790,7 +790,8 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             'survey_bounds_m':survey_bounds,
             'refinement_order':'Largest shortcut first, spatially distributed tie breaks',
             'refinement_checks':refinement_checks,
-            'gcp_surface_visibility':surface_at is not None}}
+            'gcp_surface_visibility':surface_at is not None,
+            **({'surface_source':surface_at.source} if getattr(surface_at,'source',None) else {})}}
 
 
 def _sample_surface(points):
@@ -1513,6 +1514,7 @@ def compare_gcps(points, cameras, *, camera=None, terrain_at=None, surface_at=No
             'unobservable_reasons':dict(Counter(cell['unobservable_reason'] for cell in cells
                                                 if cell['unobservable_reason'])),
             'terrain_mode':'surface' if surface_at else 'terrain' if terrain else 'none',
+            **({'surface_source':surface_at.source} if getattr(surface_at,'source',None) else {}),
             'ray_method':'cell traversal' if hasattr(surface_at or terrain,'ray_blocked')
                          else 'sampled height callback' if surface_at or terrain else 'none',
             'ray_step_m':min(ray_step,getattr(surface_at or terrain,'resolution_m',2*ray_step)/2),
@@ -1526,20 +1528,29 @@ def compare_gcps(points, cameras, *, camera=None, terrain_at=None, surface_at=No
                         'monte_carlo_trials':trials,'refine':refine,'sensitivity':sensitivity}}
 
 
-def raster_surface(elevations, columns, rows, width, height):
-    """Nearest-cell height field with exact traversal of its cell intervals."""
-    if min(columns,rows)<2 or len(elevations)!=rows*columns or min(width,height)<=0:
+def raster_surface(elevations, columns, rows, width, height, *, origin=(0.,0.), source=None):
+    """Nearest-cell lookup from south-to-north, west-to-east elevations.
+
+    Width and height span the outer cell centers. Origin is the southwest
+    cell center in the same local coordinates as points and camera poses.
+    NoData uses None. Source is an optional provenance label.
+    """
+    west,south = origin
+    if (min(columns,rows)<2 or len(elevations)!=rows*columns or min(width,height)<=0 or
+            not all(math.isfinite(v) for v in (width,height,west,south))):
         raise ValueError('Invalid terrain grid')
     dx,dy = width/(columns-1),height/(rows-1)
 
     def surface(x,y):
+        x,y = x-west,y-south
         if not (0<=x<=width and 0<=y<=height):
             return None
         return elevations[math.floor(y/dy+.5)*columns+math.floor(x/dx+.5)]
 
     def ray_blocked(point,camera,tolerance):
         cuts = [0.,1.]
-        for first,last,step in zip(point,camera,(dx,dy)):
+        for first,last,step,offset in zip(point,camera,(dx,dy),(west,south)):
+            first,last = first-offset,last-offset
             if first == last:
                 continue
             low,high = sorted((first,last))
@@ -1560,6 +1571,7 @@ def raster_surface(elevations, columns, rows, width, height):
         return False
 
     surface.sample_steps_m = (dx,dy)
+    surface.source = source
     surface.resolution_m = min(dx,dy)
     surface.ray_blocked = ray_blocked
     return surface
