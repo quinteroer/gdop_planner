@@ -1,6 +1,6 @@
 """Map the visualizer's JSON settings onto the callable Python optimizer."""
 import math
-from drone_optimizer import optimize
+from drone_optimizer import optimize, raster_surface
 
 
 def plan_request(payload, on_progress=None):
@@ -23,21 +23,10 @@ def plan_request(payload, on_progress=None):
         camera.update(image_width_px=4032,interval_s=2.0)
     elif state['cameraProfile'] != 'mini48':
         raise ValueError('Choose a supported camera profile.')
-    terrain_at = None
-    if payload.get('checkTerrain'):
-        grid = payload.get('terrainGrid')
-        if grid is None:
-            terrain_at = lambda x,y: 0 if 0<=x<=state['width'] and 0<=y<=state['height'] else None
-        else:
-            n, values = grid['gridSize'],grid['elevations']
-            if n<2 or len(values)!=n*n:
-                raise ValueError('Invalid terrain grid.')
-            def terrain_at(x,y):
-                if not (0<=x<=state['width'] and 0<=y<=state['height']):
-                    return None
-                col = math.floor(x/state['width']*(n-1)+.5)
-                row = math.floor(y/state['height']*(n-1)+.5)
-                return values[row*n+col]
+    grid = payload.get('terrainGrid')
+    terrain_at = (raster_surface(grid['elevations'], grid['gridSize'], grid['gridSize'],
+                                 state['width'], state['height']) if grid else
+                  lambda x,y: 0 if 0<=x<=state['width'] and 0<=y<=state['height'] else None)
     placement=payload.get('placementGrid')
     gcp_allowed=None
     surface_at=None
@@ -51,15 +40,13 @@ def plan_request(payload, on_progress=None):
             return mask[row*n+col]
     surface=payload.get('surfaceGrid')
     if surface:
-        size=surface['gridSize'];heights=surface['elevations']
-        if size<2 or len(heights)!=size*size:
-            raise ValueError('Invalid surface elevation grid.')
-        def surface_at(x,y):
-            if not (0<=x<=state['width'] and 0<=y<=state['height']):
-                return None
-            col=math.floor(x/state['width']*(size-1)+.5)
-            row=math.floor(y/state['height']*(size-1)+.5)
-            return heights[row*size+col]
+        size=surface['gridSize']
+        surface_at=raster_surface(surface['elevations'],size,size,state['width'],state['height'])
+    comparison=payload.get('comparison')
+    if comparison is not None:
+        comparison={**comparison,'terrain_at':terrain_at}
+        comparison.setdefault('max_distance',payload.get('maxGcpDistance') or
+                              math.hypot(state['width'],state['height'])/3)
     return optimize(points,width=state['width'],height=state['height'],
         ground=payload['ground'],altitudes=altitudes,gcp_count=counts,
         max_gcp_distance=max_distance,min_gcp_spacing=state['minSpacing'],
@@ -69,8 +56,8 @@ def plan_request(payload, on_progress=None):
         min_speed=limits['minSpeed'],max_photos=limits['maxPhotos'],
         exposure_s=limits['exposure'],blur_pixels=limits['blurPixels'],
         max_gdop=limits['maxGdop'],boundary=state.get('boundary'),
-        exclusions=payload.get('exclusions',()),terrain_at=terrain_at,
+        exclusions=payload.get('exclusions',()),terrain_at=terrain_at if payload.get('checkTerrain') else None,
         turn_radius=payload.get('turnRadius',5),
         max_route_evaluations=payload.get('searchBudget',120),
         objective=limits['priority'],on_progress=on_progress,
-        gcp_allowed=gcp_allowed,surface_at=surface_at,use_sample_bounds=True)
+        gcp_allowed=gcp_allowed,surface_at=surface_at,use_sample_bounds=True,comparison=comparison)

@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Flight & GCP Planner</title><link rel="stylesheet" href="planner.css?v=search-trace-2">
-  <script defer src="sites.js?v=search-trace-2"></script><script defer src="optimizer.js?v=search-trace-2"></script><script defer src="capture-planning.js?v=search-trace-2"></script><script defer src="app-model.js?v=search-trace-2"></script><script defer src="gcp-network.js?v=search-trace-2"></script><script defer src="python-planner.js?v=search-trace-2"></script><script defer src="gdop-heatmap.js?v=search-trace-2"></script><script defer src="mesh-surface.js?v=search-trace-2"></script><script defer src="terrain-view.js?v=search-trace-2"></script><script defer src="orbit-recorder.js?v=search-trace-2"></script><script defer src="search-playback.js?v=search-trace-2"></script><script defer src="planner-ui.js?v=search-trace-2"></script>
+  <title>Flight & GCP Planner</title><link rel="stylesheet" href="planner.css?v=gdop-v2">
+  <script defer src="sites.js?v=gdop-v2"></script><script defer src="optimizer.js?v=gdop-v2"></script><script defer src="capture-planning.js?v=gdop-v2"></script><script defer src="app-model.js?v=gdop-v2"></script><script defer src="gcp-network.js?v=gdop-v2"></script><script defer src="python-planner.js?v=gdop-v2"></script><script defer src="gdop-heatmap.js?v=gdop-v2"></script><script defer src="mesh-surface.js?v=gdop-v2"></script><script defer src="terrain-view.js?v=gdop-v2"></script><script defer src="orbit-recorder.js?v=gdop-v2"></script><script defer src="search-playback.js?v=gdop-v2"></script><script defer src="planner-ui.js?v=gdop-v2"></script>
 </head>
 <body>
   <header class="app-header">
@@ -22,7 +22,7 @@
           <div class="section-title"><span class="step">2</span><h2>Set your requirements</h2></div>
           <label for="cameraProfile">Camera</label><select id="cameraProfile"><option value="mini48">DJI Mini 4 Pro · 48 MP</option><option value="mini12">DJI Mini 4 Pro · 12 MP</option></select>
           <label for="maxGsd">Maximum pixel size <span>cm / pixel</span></label><input id="maxGsd" type="number" value="0.5" min="0.1" max="10" step="0.1" required aria-describedby="gsdHint"><p id="gsdHint" class="hint">Smaller pixels capture more detail and require more photos.</p>
-          <label for="gcpMode">Ground control count</label><select id="gcpMode"><option value="optimize">Optimize count within a range</option><option value="fixed">Use a fixed count</option></select>
+          <label for="gcpMode">Ground control count</label><select id="gcpMode"><option value="optimize">Optimize count within a range</option><option value="fixed" selected>Use a fixed count</option></select>
           <div id="countRange" class="field-pair"><div><label for="minGcps">Minimum GCPs</label><input id="minGcps" type="number" value="3" min="3" max="12" step="1" required></div><div><label for="maxGcpDistance">Max. distance to control <span>m</span></label><input id="maxGcpDistance" type="number" min="1" step="1" placeholder="Automatic"></div></div>
           <div class="field-pair"><div><label id="gcpCountLabel" for="numGcps">Maximum GCPs</label><input id="numGcps" type="number" value="12" min="3" max="12" step="1" required></div><div><label for="minSpacing">GCP spacing <span>m</span></label><input id="minSpacing" type="number" value="16" min="0" max="200" step="1" required></div></div>
           <label class="check"><input id="avoidTrees" type="checkbox" checked> Keep targets clear of trees and buildings</label><p id="placementHint" class="hint"></p>
@@ -41,6 +41,11 @@
             <label for="priority">Optimize for</label><select id="priority"><option value="distance">Shortest flight distance</option><option value="gcp_count">Fewest GCPs, then distance</option><option value="time">Shortest estimated flight time</option><option value="height">Lowest flight height</option></select>
             <div class="field-pair"><div><label for="turnRadius">Corner rounding <span>m</span></label><input id="turnRadius" type="number" value="5" min="0" max="50" step="1" required></div><div><label for="searchBudget">Route checks per height</label><input id="searchBudget" type="number" value="120" min="20" max="2000" step="20" required></div></div>
             <p class="hint">Midpoint tours and rounded turns are accepted when coverage passes. More route checks allow a longer search.</p>
+            <h3>GCP research options</h3>
+            <label class="check"><input id="comparisonRefine" type="checkbox"> Refine network placement</label>
+            <label class="check"><input id="comparisonMonteCarlo" type="checkbox"> Run 100 Monte Carlo trials</label>
+            <label class="check"><input id="comparisonSensitivity" type="checkbox"> Test survey-noise sensitivity</label>
+            <p class="hint">Research options add calculation time. Simulation and sensitivity results are included in the comparison JSON.</p>
             <h3>Photo coverage</h3>
             <div class="field-pair"><div><label for="minForward">Min. forward <span>%</span></label><input id="minForward" type="number" value="80" min="40" max="90" step="1" required></div><div><label for="minSide">Min. side <span>%</span></label><input id="minSide" type="number" value="80" min="30" max="85" step="1" required></div></div>
             <div class="field-pair"><div><label for="shutterDenominator">Shutter <span>1 / second</span></label><input id="shutterDenominator" type="number" value="1000" min="1" max="8000" required></div><div><label for="maxPhotos">Photo limit</label><input id="maxPhotos" type="number" value="3000" min="3" max="5000" step="1" required></div></div>
@@ -76,7 +81,7 @@
         <p id="terrainInfo" class="terrain-info"></p>
         <div class="map-frame"><canvas id="mapCanvas" tabindex="0" aria-label="3D terrain, flight path and GCPs. Drag to orbit, scroll to zoom, Shift-drag to pan. Arrow keys rotate, plus and minus zoom, zero resets."></canvas><div id="mapEmpty" class="map-empty">Your flight path and GCP layout will appear here.</div><div class="north-marker" aria-hidden="true">↑<br>N</div></div>
         <p id="viewInstructions" class="view-instructions">Drag to orbit · Scroll or pinch to zoom · Shift-drag or two fingers to pan</p>
-        <div class="map-footer"><div class="map-key"><span><i class="route-key"></i>Flight path</span><span><i class="gcp-key"></i>GCP location</span><span><i class="midpoint-key"></i>GCP midpoint</span><span id="coverageKey" hidden><i class="gap-key"></i>Coverage gap</span></div><label class="check"><input id="showMidpoints" type="checkbox" checked> Show GCP midpoints</label><label class="check"><input id="showPlacement" type="checkbox"> Show placement screening</label><label class="check"><input id="showGdop" type="checkbox"> GDOP heatmap</label><label class="check"><input id="showCoverage" type="checkbox"> Show coverage</label></div>
+        <div class="map-footer"><div class="map-key"><span><i class="route-key"></i>Flight path</span><span><i class="gcp-key"></i>GCP location</span><span><i class="midpoint-key"></i>GCP midpoint</span><span id="coverageKey" hidden><i class="gap-key"></i>Coverage gap</span></div><label class="check"><input id="showMidpoints" type="checkbox" checked> Show GCP midpoints</label><label class="check"><input id="showPlacement" type="checkbox"> Show placement screening</label><label class="check"><input id="showGdop" type="checkbox"> Show heatmap</label><label class="check"><input id="showCoverage" type="checkbox"> Show coverage</label></div>
         <p id="gdopLegend" class="gdop-legend" hidden></p>
       </section>
       <section class="results" aria-label="Plan results">
@@ -85,7 +90,17 @@
           <div class="stat-card"><span>Flight time</span><strong id="resultTime">—</strong><small>Constant-speed estimate</small></div><div class="stat-card"><span>Photos</span><strong id="resultPhotos">—</strong><small id="resultPhotoDetail">Planned capture positions</small></div><div class="stat-card"><span>Flight height</span><strong id="resultHeight">—</strong><small>Above site reference</small></div><div class="stat-card"><span>Ground control</span><strong id="resultGcps">—</strong><small id="resultGcpDetail">Selected by GDOP</small></div>
         </div>
         <p id="planSummary" class="plan-summary">Set your requirements and select Find best plan to compare routes.</p>
-        <details id="planDetails" class="result-details" hidden><summary>View plan details</summary><dl id="planMetrics"></dl><h3>GCP coordinates</h3><p id="coordinateInfo" class="hint"></p><div class="table-scroll"><table><thead><tr><th>GCP</th><th>Easting / X (m)</th><th>Northing / Y (m)</th><th>Elevation (m)</th></tr></thead><tbody id="gcpRows"></tbody></table></div><p class="hint">Python evaluates midpoint tours, waypoint changes and rounded turns. GCP locations follow the paper's GDOP ranking with a minimum spacing constraint. The geometric search returns the shortest accepted candidate it finds. Rounded turns are geometric estimates.</p></details>
+        <section id="comparisonPanel" class="result-details" hidden>
+          <h3>GCP network comparison</h3>
+          <p id="comparisonSummary" class="hint"></p>
+          <div class="field-pair">
+            <div><label for="comparisonMethod">Display GCP network</label><select id="comparisonMethod"></select></div>
+            <div><label for="comparisonMap">Heatmap layer</label><select id="comparisonMap"><option value="weighted_gdop">Weighted GDOP</option><option value="visible_views">Usable camera views</option><option value="occluded_views">Occluded camera views</option><option value="gsd_m">Best GSD</option><option value="nearest_gcp_m">Distance to control</option><option value="horizontal_sigma_m">Horizontal uncertainty</option><option value="vertical_sigma_m">Vertical uncertainty</option><option value="within_targets">Accuracy targets</option></select></div>
+          </div>
+          <div class="button-pair"><button id="exportComparison" class="secondary" type="button">Download comparison JSON</button><button id="exportComparisonCells" class="secondary" type="button">Download cell maps CSV</button></div>
+          <div class="table-scroll"><table><thead><tr><th>Rank</th><th>Method</th><th>Control coverage</th><th>Meets targets</th><th>Horizontal P95</th><th>Vertical P95</th><th>Network time</th></tr></thead><tbody id="comparisonRows"></tbody></table></div>
+        </section>
+        <details id="planDetails" class="result-details" hidden><summary>View plan details</summary><dl id="planMetrics"></dl><h3>GCP coordinates</h3><p id="coordinateInfo" class="hint"></p><div class="table-scroll"><table><thead><tr><th>GCP</th><th>Easting / X (m)</th><th>Northing / Y (m)</th><th>Elevation (m)</th></tr></thead><tbody id="gcpRows"></tbody></table></div><p class="hint">Python evaluates midpoint tours, waypoint changes and rounded turns. The flight search uses the original GDOP baseline. The comparison evaluates six networks on the accepted flight. The geometric search returns the shortest accepted candidate it finds. Rounded turns are geometric estimates.</p></details>
       </section>
       <p class="planning-note">Planning estimates only. Verify obstacles, access and control coordinates in the field. Pixel size is not survey accuracy; 1 cm accuracy requires independent checkpoints.</p>
     </main>
