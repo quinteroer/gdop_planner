@@ -269,6 +269,122 @@ def _spread_order(count):
     return order
 
 
+def _survey_sweeps(points, gap, valid, segment, adaptive):
+    """Use sampled XY positions as a graph. Keep all demand points in scoring."""
+    usable = {p[:2]:p[2] for p in points if valid(p[:2])}
+    if len(usable)<2:
+        return []
+    # Spatial buckets also work for nonrectangular and irregular samples.
+    xs,ys = zip(*usable)
+    step = max(gap/8, math.sqrt((max(xs)-min(xs))*(max(ys)-min(ys))/len(xs))*1.6)
+    buckets = {}
+    for p in usable:
+        buckets.setdefault((math.floor(p[0]/step),math.floor(p[1]/step)),[]).append(p)
+
+    @lru_cache(None)
+    def adjacent(p):
+        i,j = math.floor(p[0]/step),math.floor(p[1]/step)
+        nearest = {}
+        for x in range(i-1,i+2):
+            for y in range(j-1,j+2):
+                for q in buckets.get((x,y),()):
+                    if q==p:
+                        continue
+                    sector = round(math.atan2(q[1]-p[1],q[0]-p[0])*4/math.pi)%8
+                    nearest[sector] = min(nearest.get(sector,(math.inf,None)),(_distance(p,q),q))
+        return [q for _,q in nearest.values() if segment(p,q)]
+
+    unseen = set(usable)
+    largest = []
+    for root in usable:
+        if root not in unseen:
+            continue
+        component = [root]
+        unseen.remove(root)
+        for p in component:
+            for q in adjacent(p):
+                if q in unseen:
+                    unseen.remove(q)
+                    component.append(q)
+        if len(component)>len(largest):
+            largest = component
+    if len(largest)<2:
+        return []
+
+    def link(a,b):
+        if segment(a,b):
+            return [b]
+        queue = [(_distance(a,b),0,a)]
+        parent,cost = {a:None},{a:0}
+        while queue:
+            _,distance,p = heapq.heappop(queue)
+            if distance>cost[p]:
+                continue
+            if p==b:
+                chain = []
+                while p!=a:
+                    chain.append(p)
+                    p = parent[p]
+                result = []
+                while chain:
+                    k = next(k for k,q in enumerate(chain) if segment(p,q))
+                    p = chain[k]
+                    result.append(p)
+                    del chain[k:]
+                return result
+            for q in adjacent(p):
+                trial = distance+_distance(p,q)
+                if trial<cost.get(q,math.inf):
+                    cost[q],parent[q] = trial,p
+                    heapq.heappush(queue,(trial+_distance(q,b),trial,q))
+        return []
+
+    # Major axis of the survey, plus its perpendicular and world axes.
+    mx,my = (sum(p[k] for p in points)/len(points) for k in (0,1))
+    centered = [(x-mx,y-my) for x,y,z in points]
+    angle = .5*math.atan2(2*sum(x*y for x,y in centered),sum(x*x-y*y for x,y in centered))
+    routes = []
+    for heading in (angle,angle+math.pi/2,math.pi/2,0):
+        c,s = math.cos(heading),math.sin(heading)
+        rows = sorted((y*c-x*s,x*c+y*s,(x,y)) for x,y in largest)
+        def sweep(variable):
+            nodes = []
+            i = 0
+            reverse = False
+            while i<len(rows):
+                distance = gap
+                if variable:
+                    distance *= (adaptive[0]-usable[rows[i][2]])/(adaptive[0]-adaptive[1])
+                j = i+1
+                while j<len(rows) and rows[j][0]<rows[i][0]+distance:
+                    j+=1
+                group = rows[i:j]
+                ends = [f(group,key=lambda r:r[1])[2] for f in (min,max)]
+                for q in ends[::-1] if reverse else ends:
+                    if not nodes:
+                        nodes.append(q)
+                    elif nodes[-1]!=q:
+                        path = link(nodes[-1],q)
+                        if not path:
+                            return []
+                        nodes.extend(path)
+                reverse = not reverse
+                i = j
+            return nodes
+        routes.append(sweep(False))
+        if len(routes)==1:
+            variable = sweep(True)
+    cross = []
+    if routes[0] and routes[1]:
+        last = routes[0][-1]
+        for line in sorted((routes[1],routes[1][::-1]),key=lambda v:_distance(last,v[0])):
+            bridge = link(last,line[0])
+            if bridge:
+                cross = routes[0]+bridge+line[1:]
+                break
+    return routes+[variable,cross]
+
+
 def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
              gcp_count=(3, 12), max_gcp_distance=None, min_gcp_spacing=16.0,
              camera=None, forward_overlap=.8, side_overlap=.8,
@@ -522,6 +638,23 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             failures['speed'] += 1
             continue
 
+        @lru_cache(maxsize=32768)
+        def clearance_issue(a,b):
+            for label,model in (('surface',surface_at),('terrain',terrain_at)):
+                if model is None:
+                    continue
+                if hasattr(model,'crossing_heights'):
+                    heights = (model(*a),model(*b),*(v for _,_,v in
+                        model.crossing_heights((*a,elevation),(*b,elevation))))
+                else:
+                    heights = (model(*q) for q in _densify([a,b],path_step))
+                for h in heights:
+                    if h is None or not math.isfinite(h):
+                        return label+'_nodata'
+                    if elevation-h < min_clearance:
+                        return label+'_clearance'
+            return None
+
         def evaluate(nodes, radius, *, supplemental=False):
             nonlocal evaluated, altitude_evaluations
             if not supplemental and (
@@ -547,13 +680,13 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             if any(not segment_valid(a,b) for a,b in zip(path,path[1:])):
                 failures['rounded_boundary'] += 1
                 return None
-            if joint and surface_at:
-                for x,y in path:
-                    z = surface_at(x,y)
-                    if z is None or not math.isfinite(z) or elevation-z < min_clearance:
-                        failures['surface_clearance'] += 1
+            if joint:
+                for a,b in zip(path,path[1:]):
+                    issue = clearance_issue(a,b)
+                    if issue:
+                        failures[issue] += 1
                         return None
-            if terrain_at is not None:
+            elif terrain_at is not None:
                 for x,y in path:
                     z = terrain_at(x,y)
                     if z is None or not math.isfinite(z) or elevation-z < min_clearance:
@@ -685,6 +818,36 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             for line in lines:
                 keep('sweep',check(wrap(line),turn_radius))
                 keep('sweep',check(wrap(line[::-1]),turn_radius))
+            if (surface_at or terrain_at or boundary or flight_boundary or
+                    len(points)<len({p[0] for p in points})*len({p[1] for p in points})):
+
+                @lru_cache(maxsize=32768)
+                def supported(a,b):
+                    return segment_valid(a,b) and not clearance_issue(a,b)
+                sweeps = _survey_sweeps(points,spacing,
+                    lambda a:_inside(a,flight_boundary) and not clearance_issue(a,a),
+                    supported,(elevation,highest))
+                if sweeps:
+                    for k,line in enumerate(sweeps[:5]):
+                        if len(line)<2:
+                            continue
+                        options = [check(wrap(line)),check(wrap(line[::-1]))]
+                        if turn_radius:
+                            options.append(check(wrap(line),turn_radius))
+                        for trial in options:
+                            if trial:
+                                keep('terrain' if k==4 else 'sweep',trial)
+                                if k==2:
+                                    keep('lawnmower',trial)
+                                seeds.append(trial)
+                                lines.append(trial['waypoints'][int(start is not None):len(trial['waypoints'])-int(end is not None)])
+                                seed_distances.append(trial['distance_m'])
+                    if sweeps[5]:
+                        keep('cross',check(wrap(sweeps[5])))
+                        if not any(seeds):
+                            # A second pass changes the phase of capture positions.
+                            repeated = sweeps[5]+sweeps[5][-2::-1]
+                            keep('cross',check(wrap(repeated)))
             valid = [r for r in seeds if r]
             if not valid:
                 continue
@@ -727,6 +890,8 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
                 for k in choices:
                     if max_route_evaluations and altitude_evaluations>=max_route_evaluations:
                         break
+                    if not segment_valid(nodes[k-1],nodes[k+1]) or clearance_issue(nodes[k-1],nodes[k+1]):
+                        continue
                     trial = check(nodes[:k]+nodes[k+1:],turn_radius)
                     if trial and rank(trial)<rank(hybrid) and max(a['gdop'] for a in trial['analysis'])<=ceiling:
                         hybrid = trial
@@ -860,7 +1025,8 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
                                exclusions,placement_allowed)
             route = dict(route,gcp_indices=ids or route['gcp_indices'])
             return _supplement_oblique(route,points,cam,terrain,surface_at,path_step,survey_bounds,
-                segment_valid,min_clearance,max_photos,max_gsd,oblique_tilt,oblique_distance_factor,settings)
+                segment_valid,min_clearance,max_photos,max_gsd,oblique_tilt,oblique_distance_factor,settings,
+                strict_surface=True)
         best, matrix = _compare_flights(flights,points,cam,boundary,terrain,surface_at,
             placement_allowed,count_min,count_max,settings,objective,supplement,_joint)
         if best:
@@ -1123,7 +1289,7 @@ def _cell_measurements(points, cameras, camera, terrain, surface, ray_step,
 
 def _supplement_oblique(baseline, points, camera, terrain, surface, step, bounds,
                        segment_valid, clearance, max_photos, max_gsd, tilt,
-                       distance_factor, settings):
+                       distance_factor, settings, strict_surface=False):
     """Evaluate short inward-looking strips with the same controls and datum."""
     image_noise = settings.get('image_noise',.5)
     horizontal = settings.get('horizontal_target',.05)
@@ -1180,6 +1346,8 @@ def _supplement_oblique(baseline, points, camera, terrain, surface, step, bounds
     @lru_cache(maxsize=8192)
     def safe(point):
         surfaces = [callback(*point) if callback else None for callback in (terrain,surface)]
+        if strict_surface and surface and (surfaces[1] is None or not math.isfinite(surfaces[1])):
+            return False
         if terrain and (surfaces[0] is None or not math.isfinite(surfaces[0])):
             return False
         return all(altitude-z>=clearance-1e-8 for z in surfaces
@@ -1223,6 +1391,11 @@ def _supplement_oblique(baseline, points, camera, terrain, surface, step, bounds
                     continue
                 path = _densify([anchor,start,end,anchor],step)
                 if not all(map(safe,path)):
+                    continue
+                if strict_surface and any(
+                        model.ray_blocked((*a,altitude),(*b,altitude),-clearance)
+                        for model in (terrain,surface) if hasattr(model,'crossing_heights')
+                        for a,b in legs):
                     continue
                 anchor_distance = path_distances[index]
                 split = bisect_right(nadir_distances,anchor_distance+1e-8)
@@ -1680,7 +1853,7 @@ def raster_surface(elevations, columns, rows, width, height, *, origin=(0.,0.), 
             return None
         return elevations[math.floor(y/dy+.5)*columns+math.floor(x/dx+.5)]
 
-    def ray_blocked(point,camera,tolerance):
+    def crossing_heights(point,camera):
         cuts = [0.,1.]
         for first,last,step,offset in zip(point,camera,(dx,dy),(west,south)):
             first,last = first-offset,last-offset
@@ -1697,12 +1870,18 @@ def raster_surface(elevations, columns, rows, width, height, *, origin=(0.,0.), 
         for a,b in zip(cuts,cuts[1:]):
             t = (a+b)/2
             height_at_cell = surface(x+t*(ax-x),y+t*(ay-y))
+            yield a,b,height_at_cell
+
+    def ray_blocked(point,camera,tolerance):
+        z,az = point[2],camera[2]
+        for a,b,height_at_cell in crossing_heights(point,camera):
             if height_at_cell is None or not math.isfinite(height_at_cell):
                 return True
             if height_at_cell > min(z+a*(az-z),z+b*(az-z))+tolerance:
                 return True
         return False
 
+    surface.crossing_heights = crossing_heights
     surface.sample_steps_m = (dx,dy)
     surface.source = source
     surface.resolution_m = min(dx,dy)
@@ -1897,6 +2076,9 @@ def _compare_flights(flights, points, camera, boundary, terrain, surface, allowe
         max_gcp_distance=entry['metrics']['max_gcp_distance_m'],gcp_pair_midpoints=mids,
         midpoint_passage=[dict(point=p,nearest_path_sample_m=min(_distance(p,q) for q in route['path']))
                           for p in mids],midpoints_considered=[],midpoints_retained_as_waypoints=[])
+    if entry['metrics']['target_fraction']<1:
+        route['coverage_warning'] = 'Predicted targets met on {:.1%} of survey samples.'.format(
+            entry['metrics']['target_fraction'])
     if policy['full']:
         route['comparison'] = data
     if not policy['full']:
@@ -1971,6 +2153,8 @@ def run_arcgis_tool():
         json.dump({"origin_m": map_origin, "crs_wkt": crs_wkt, **result},
                   stream, allow_nan=False)
     arcpy.SetParameterAsText(4, str(plan_path))
+    if result["plan"] and result["plan"].get("coverage_warning"):
+        arcpy.AddWarning(result["plan"]["coverage_warning"])
     if result["plan"] is None:
         arcpy.AddWarning(f"No route met the supplied limits. See {plan_path} for diagnostics.")
 

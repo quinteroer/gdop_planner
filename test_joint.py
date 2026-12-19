@@ -35,3 +35,30 @@ class JointTest(unittest.TestCase):
         result = optimize_joint(POINTS,**{**OPTIONS,'gcp_count':(3,6)},oblique_pass=True)
         self.assertTrue(3 <= result['plan']['gcp_count'] <= 6)
         json.dumps(result,allow_nan=False)
+
+    def test_missing_corners(self):
+        from drone_optimizer import raster_surface
+        grid = [0.] * 35
+        for i in (0,6,28,34):
+            grid[i] = None
+        surface = raster_surface(grid,7,5,60,40)
+        r = optimize_joint(POINTS,**OPTIONS,surface_at=surface)
+        self.assertIsNotNone(r['plan'])
+        self.assertGreater(r['diagnostics']['rejections']['surface_nodata'],0)
+        self.assertEqual(len(r['points']),35)
+        for flight in r['matrix']['flights'].values():
+            for a,b in zip(flight['path'],flight['path'][1:]):
+                self.assertFalse(surface.ray_blocked(a,b,-15))
+
+    def test_nodata_is_not_clearance(self):
+        for height,reason in [(None,'surface_nodata'),(30,'surface_clearance')]:
+            result = optimize_joint(POINTS,**OPTIONS,surface_at=lambda x,y:height)
+            self.assertIsNone(result['plan'])
+            self.assertGreater(result['diagnostics']['rejections'][reason],0)
+
+    def test_thin_unknown_strip(self):
+        from drone_optimizer import raster_surface
+        surface = raster_surface(([0.]*60+[None]+[0.]*60)*2,121,2,60,40)
+        result = optimize_joint(POINTS,**OPTIONS,surface_at=surface,
+                                start=(0,0),end=(60,40),path_step=7)
+        self.assertIsNone(result['plan'])

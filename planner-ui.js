@@ -15,9 +15,19 @@
   const methodNames={legacy:'Flight-search baseline',greedy:'Legacy greedy',grid:'Regular grid',
     k_medoids:'K-medoids',cvt:'Constrained CVT',edge_k_medoids:'Edge K-medoids',edge_cvt:'Edge CVT'};
   let joint=null;
-  const flightNames={lawnmower:'Lawnmower',sweep:'Axis sweep',terrain:'Terrain spacing',
+  const flightNames={lawnmower:'Lawnmower',sweep:'Aligned sweep',terrain:'Terrain spacing',
     cross:'Cross-grid',information:'Information strip',hybrid:'Hybrid'};
   const pairName=r=>flightNames[r.flight]+' / '+methodNames[r.method];
+  function rejectionSummary(result){
+    const labels={surface_nodata:'missing surface heights',terrain_nodata:'missing terrain heights',
+      surface_clearance:'insufficient surface clearance',terrain_clearance:'insufficient terrain clearance',
+      clearance:'height below clearance limit',gsd:'pixel size above limit',
+      coverage_or_gdop:'insufficient views, spread or GDOP quality',photo_budget:'photo limit exceeded',
+      flight_boundary:'outside flight boundary',rounded_boundary:'turn outside boundary',
+      insufficient_open_ground:'too few open GCP locations',speed:'speed limits',seed_budget:'grid too large'};
+    return Object.entries(result.diagnostics.rejections).sort((a,b)=>b[1]-a[1])
+      .map(([key,count])=>count+' × '+(labels[key]||key)).join(' · ');
+  }
   function showMatrix(result,state){
     joint={result,state};
     const rows=result.matrix.rows.slice().sort((a,b)=>(a.rank??99)-(b.rank??99));
@@ -25,6 +35,8 @@
     $('jointWinner').textContent=rows[0].rank?
       'Best pair · '+pairName(rows[0])+' · '+rows.filter(r=>r.rank).length+' feasible.':
       'No qualifying pair. Expand the table to inspect rejection reasons.';
+    const summary=rejectionSummary(result);
+    if(summary)$('jointWinner').textContent+=' Search rejections across routes and heights · '+summary;
     $('jointSelect').replaceChildren(...rows.filter(r=>r.metrics).map(r=>
       new Option((r.rank?'#'+r.rank:'Rejected')+' · '+pairName(r),r.flight+'/'+r.method)));
     $('jointSelect').disabled=!rows.some(r=>r.metrics);
@@ -158,10 +170,11 @@
       showMatrix(result,state);
       plan=null;
       if(result.plan){
-        inspectPair();badge('Plan ready','ready');
-        setStatus('Best feasible pair selected. Inspect all 36 results below.');
+        inspectPair();
       }else{
-        badge('No qualifying pair');setStatus('No pair met the limits. See the comparison table.',true);
+        badge('No qualifying pair');
+        const failed=[...new Set(result.matrix.rows.map(r=>r.reason).filter(Boolean))];
+        setStatus('No qualifying pair. '+failed.join(' · ')+'. '+rejectionSummary(result),true);
       }
       renderResults();draw();
     }catch(error){setStatus(error.message,true);badge(plan?'Previous plan retained':'Check settings');}
@@ -171,7 +184,7 @@
     }
   }
   function renderResults(){
-    $('exportFlight').disabled=!plan;$('exportGcps').disabled=!plan;$('planDetails').hidden=!plan;
+    $('exportFlight').disabled=!plan||!!plan.rejected;$('exportGcps').disabled=!plan||!!plan.rejected;$('planDetails').hidden=!plan;
     $('mapEmpty').hidden=!!plan||draft.length>0||running;
     $('comparisonPanel').hidden=!plan?.comparison;
     if(!plan){
@@ -242,6 +255,11 @@
       $('jointSelect').value=plan.flight+'/'+$('comparisonMethod').value;
       $('jointActive').textContent=entry.reason?'Rejected · '+entry.reason:'Showing '+flightNames[plan.flight]+' · '+entry.count+' GCPs';
       plan.rejected=!!entry.reason;
+      const partial=entry.metrics.target_fraction<1;
+      badge(entry.reason?'Rejected':partial?'Partial coverage':'Plan ready',partial||entry.reason?'':'ready');
+      setStatus((entry.reason?entry.reason+'. ':'')+pairName({flight:plan.flight,method:$('comparisonMethod').value})+
+        ' · '+(100*entry.metrics.target_fraction).toFixed(1)+'% of survey samples meet predicted accuracy targets.'+
+        (partial?' Review observation gaps before using this plan.':''),partial||!!entry.reason);
       plan.state.numGcps=entry.count;
       const points=entry.indices.map(i=>plan.points[i]);
       const values=entry.indices.map(i=>plan.comparison.cells[i].weighted_gdop);
