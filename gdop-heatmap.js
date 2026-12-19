@@ -16,7 +16,7 @@
     const delta=scale.max-scale.min;
     const t=delta<=0?0:scale.min>0&&!scale.layer?.endsWith('_views')
       ?Math.log(value/scale.min)/Math.log(scale.max/scale.min):(value-scale.min)/delta;
-    const position=scale.layer==='visible_views'?1-t:t;
+    const position=['visible_views','surface_views'].includes(scale.layer)?1-t:t;
     return `hsla(${140*(1-Math.max(0,Math.min(1,position)))},85%,48%,.55)`;
   }
   const api={range,color};

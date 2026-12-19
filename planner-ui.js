@@ -35,6 +35,12 @@
     $('jointWinner').textContent=rows[0].rank?
       'Best pair · '+pairName(rows[0])+' · '+rows.filter(r=>r.rank).length+' feasible.':
       'No qualifying pair. Expand the table to inspect rejection reasons.';
+    if(result.matrix.unique_flights)$('jointWinner').textContent+=' '+result.matrix.unique_flights+' distinct flight paths.';
+    const frontier=rows.filter(r=>r.pareto).sort((a,b)=>a.time_s-b.time_s);
+    if(frontier.length){
+      const options=[...new Set(frontier.map(r=>(r.time_s/60).toFixed(2)+' min at '+(100*r.metrics.target_fraction).toFixed(2)+'%'))];
+      $('jointWinner').textContent+=' Best time and accuracy tradeoffs · '+options.join(' · ')+'.';
+    }
     const summary=rejectionSummary(result);
     if(summary)$('jointWinner').textContent+=' Search rejections across routes and heights · '+summary;
     $('jointSelect').replaceChildren(...rows.filter(r=>r.metrics).map(r=>
@@ -43,10 +49,10 @@
     $('jointActive').textContent='';
     $('jointRows').replaceChildren(...rows.map(r=>{
       const tr=document.createElement('tr'),m=r.metrics;
-      for(const v of [r.rank??'—',flightNames[r.flight],methodNames[r.method],
+      for(const v of [r.rank??'—',flightNames[r.flight],methodNames[r.method],r.count??"—",
         r.time_s?(r.time_s/60).toFixed(2):'—',r.photos??'—',
         m?(100*m.target_fraction).toFixed(1)+'%':'—',m?(100*m.coverage_fraction).toFixed(1)+'%':'—',
-        m?.tail_m!=null?(100*m.tail_m).toFixed(2):'—',r.reason||'Feasible']){
+        m?.tail_m!=null?(100*m.tail_m).toFixed(2):'—',r.reason||(r.pareto?'Pareto frontier':'Feasible')]){
         const td=document.createElement('td');td.textContent=v;tr.append(td);
       }
       return tr;
@@ -151,7 +157,7 @@
       const request={jointSearch:true,state,limits,points,ground:ground(),exclusions,
         gcpMode:$('gcpMode').value,minGcps:number('minGcps'),
         maxGcpDistance:$('gcpMode').value==='optimize'&&$('maxGcpDistance').value.trim()?number('maxGcpDistance'):null,
-        turnRadius:number('turnRadius'),searchBudget:number('searchBudget'),
+        requiredPercent:number('requiredPercent'),turnRadius:number('turnRadius'),searchBudget:number('searchBudget'),
         obliquePass:$('obliquePass').checked,
         comparison:{refine:$('comparisonRefine').checked,monte_carlo:$('comparisonMonteCarlo').checked,
           sensitivity:$('comparisonSensitivity').checked},
@@ -161,6 +167,10 @@
         surfaceGrid:site?.surfaceGrid||null,
         terrainGrid:site?{gridSize:site.gridSize,elevations:site.elevations}:null};
       const result=await PythonPlanner.solve(request,message=>{
+        if(message.stage==='counts'){
+          setStatus('Checking '+flightNames[message.flight]+' · '+message.count+' GCPs across six methods…');
+          return;
+        }
         searchPlayback.add(message);
         if(message.type==='status')setStatus(message.message);
         else setStatus(`Checking geometric route ${message.evaluated_routes} at ${message.altitude_m} m…`);
@@ -198,6 +208,12 @@
     $('resultHeight').innerHTML=`${s.altitude.toFixed(0)} <em>m</em>`;$('resultGcps').textContent=g.points.length;
     $('resultPhotoDetail').textContent=`${(r.gsd*100).toFixed(2)} cm/pixel`;$('resultGcpDetail').textContent=`At least ${s.minSpacing} m apart`;
     $('planSummary').textContent=`${r.distance.toFixed(0)} m geometric route · ${r.rounded?'rounded turns':'angular turns'} · ${r.speed.toFixed(2)} m/s · fixed camera heading ${heading(r.axis)}°. Geometric coverage checked at ${plan.points.length} ground samples.`;
+    if(r.cleanup){
+      const a=r.cleanup;
+      $('planSummary').textContent+=' '+(a.oblique_locked?'Oblique strip held fixed.':
+        'Route cleanup · '+a.before_m.toFixed(1)+' → '+r.distance.toFixed(1)+' m · '+a.saved_m.toFixed(1)+' m saved.')+
+        ' Time assumes 2 m/s² acceleration and braking, excluding takeoff and landing.';
+    }
     const bounds=searchReport.survey_bounds_m;
     const metrics=[['Survey sample extent',`${(bounds[2]-bounds[0]).toFixed(0)} × ${(bounds[3]-bounds[1]).toFixed(0)} m`],['Route alternatives refined',searchReport.refinement_checks.filter(v=>v.checks>0).length],['Minimum terrain clearance',plan.clearance.toFixed(1)+' m'],['Maximum distance to a GCP',g.maxDistance.toFixed(1)+' m'],['Mean GCP GDOP',g.meanGdop.toFixed(3)],['GCP surface visibility',searchReport.gcp_surface_visibility?'DSM checked':'Ground geometry only'],['Minimum GCP photo views',Math.min(...g.viewCounts)],['Minimum usable views',Math.min(...plan.analysis.counts)],['Minimum viewing spread',Math.min(...plan.analysis.angles).toFixed(1)+'°'],['Geometric routes checked',searchReport.evaluated_routes],['Midpoint tours attempted',searchReport.midpoint_routes_attempted],['Initial grid distance',searchReport.shortest_grid_seed_m?.toFixed(0)+' m'],['Search limit',searchReport.evaluation_budget_per_altitude+' checks per height']];
     $('planMetrics').replaceChildren(...metrics.map(([key,value])=>{const d=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=key;dd.textContent=value;d.append(dt,dd);return d;}));
@@ -254,6 +270,17 @@
     if(entry?.status==='complete'){
       $('jointSelect').value=plan.flight+'/'+$('comparisonMethod').value;
       $('jointActive').textContent=entry.reason?'Rejected · '+entry.reason:'Showing '+flightNames[plan.flight]+' · '+entry.count+' GCPs';
+      if(entry.swap_from)$('jointActive').textContent+=' · Refined by one GCP swap';
+      const surface=plan.comparison.surface_observable_fraction;
+      if(surface!=null)$('jointActive').textContent+=' · Observable ground '+(100*plan.comparison.observable_fraction).toFixed(1)+'% · Observable DSM surface '+(100*surface).toFixed(1)+'% of all samples. Only ground counts toward accuracy.';
+      $('countRows').replaceChildren(...(entry.counts||[]).map(e=>{
+        const row=document.createElement('tr');
+        for(const value of [e.count,e.metrics?(100*e.metrics.target_fraction).toFixed(2)+'%':'—',
+          e.metrics?(100*e.metrics.tail_m).toFixed(2):'—',e.reason||(e.count===entry.count?'Selected':'Feasible')]){
+          const td=document.createElement('td');td.textContent=value;row.append(td);
+        }
+        return row;
+      }));
       plan.rejected=!!entry.reason;
       const partial=entry.metrics.target_fraction<1;
       badge(entry.reason?'Rejected':partial?'Partial coverage':'Plan ready',partial||entry.reason?'':'ready');
@@ -304,7 +331,7 @@
     const layer=$('comparisonMap'),label=layer.selectedOptions[0].textContent;
     $('gdopLegend').textContent=layer.value==='within_targets'&&plan?.networkMaps
       ?'Green means both accuracy targets and the control-distance limit are met. Red means at least one limit is exceeded.'
-      :heatRange?`${label} · ${heatRange.min.toPrecision(3)} to ${heatRange.max.toPrecision(3)}${layer.value.endsWith('_m')?' m':''}. ${layer.value==='visible_views'?'Green is more views.':'Green is lower.'} Gray marks missing estimates.`
+      :heatRange?`${label} · ${heatRange.min.toPrecision(3)} to ${heatRange.max.toPrecision(3)}${layer.value.endsWith('_m')?' m':''}. ${['visible_views','surface_views'].includes(layer.value)?'Green is more views.':'Green is lower.'} Gray marks missing estimates.`
       :plan?'Select a ranked network to view its control and accuracy maps.':'Run Find best plan to calculate the heatmap.';
     const originalMesh=$('surfaceModel').value==='mesh'&&site?.sceneMesh;
     $('surfaceModel').disabled=viewMode==='2d'||!site?.sceneMesh;
@@ -391,7 +418,7 @@
   $('exportComparisonCells').addEventListener('click',()=>{
     if(!plan?.comparison)return;
     const {origin_m:[x,y]}=coordinates(),c=plan.comparison;
-    const shared=['weighted_gdop','visible_views','occluded_views','marker_views','gsd_m','slope_deg','eligible','observable','unobservable_reason'];
+    const shared=['surface_views','surface_gdop','weighted_gdop','visible_views','occluded_views','marker_views','gsd_m','slope_deg','eligible','observable','unobservable_reason'];
     const fields=['nearest_gcp_m','horizontal_sigma_m','vertical_sigma_m','within_targets','control_covered'];
     const rows=[['method','x_m','y_m','z_m',...shared,'selected',...fields].join(',')];
     for(const [id,entry] of Object.entries(c.methods)){
@@ -406,8 +433,8 @@
     plan.gcps.points.forEach((p,i)=>rows.push(['GCP'+(i+1),(p[0]+(site?.west||0)).toFixed(3),(p[1]+(site?.south||0)).toFixed(3),p[2].toFixed(3),plan.gcps.values[i].toFixed(6),site?.crs||'local',site?.verticalDatum||'local'].join(',')));exportCsv(rows,'gcps');
   });
   $('exportFlight').addEventListener('click',()=>{
-    if(!plan)return;const rows=['waypoint_id,capture_photo,easting_m,northing_m,camera_elevation_m,crs,vertical_datum,elapsed_estimate_s,footprint_heading_deg,tilt_from_nadir_deg,speed_mps,photo_interval_s'];
-    plan.path.forEach((p,i)=>{const c=p.position,elapsed=p.distance/plan.route.speed;
+    if(!plan)return;const rows=['waypoint_id,capture_photo,easting_m,northing_m,camera_elevation_m,crs,vertical_datum,elapsed_estimate_s,footprint_heading_deg,tilt_from_nadir_deg,cruise_speed_mps,nominal_photo_interval_s'];
+    plan.path.forEach((p,i)=>{const c=p.position,elapsed=p.elapsed??p.distance/plan.route.speed;
       rows.push([i+1,p.capture,(c[0]+(site?.west||0)).toFixed(3),(c[1]+(site?.south||0)).toFixed(3),c[2].toFixed(3),site?.crs||'local',site?.verticalDatum||'local',elapsed.toFixed(3),p.heading??heading(plan.route.axis),p.tilt??0,plan.route.speed.toFixed(3),plan.route.interval].join(','));});exportCsv(rows,'flight');
   });
   $('view3d').addEventListener('click',()=>setViewMode('3d'));

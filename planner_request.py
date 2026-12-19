@@ -50,7 +50,9 @@ def plan_request(payload, on_progress=None):
         comparison.setdefault('max_distance',max_distance or
                               math.hypot(state['width'],state['height'])/3)
     search = optimize_joint if payload.get("jointSearch") else optimize
-    return search(points,width=state['width'],height=state['height'],
+    joint_options = ({'required_fraction':payload.get('requiredPercent',0)/100}
+                     if search is optimize_joint else {})
+    return search(points,**joint_options,width=state['width'],height=state['height'],
         ground=payload['ground'],altitudes=altitudes,gcp_count=counts,
         max_gcp_distance=max_distance,min_gcp_spacing=state['minSpacing'],
         camera=camera,forward_overlap=limits['minForward']/100,

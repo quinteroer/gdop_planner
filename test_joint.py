@@ -62,3 +62,49 @@ class JointTest(unittest.TestCase):
         result = optimize_joint(POINTS,**OPTIONS,surface_at=surface,
                                 start=(0,0),end=(60,40),path_step=7)
         self.assertIsNone(result['plan'])
+
+    def test_spike_and_exposure_schedule(self):
+        from drone_optimizer import _capture_shortcuts, _motion
+        path = [(0,0,40),(3,4,40),(6,0,40),(16,0,40)]
+        seed = _motion(dict(path=path,cams=[path[0],path[2],path[3]],
+                            speed_m_s=2,capture_spacing_m=10,distance_m=20))
+        result = _capture_shortcuts(seed,lambda a,b:True,2,5)
+        self.assertEqual(result['cams'],seed['cams'])
+        self.assertAlmostEqual(result['distance_m'],16)
+        self.assertEqual(result['capture_distances_m'],[0,6,16])
+        self.assertLessEqual(result['time_s'],seed['time_s'])
+        times = result['capture_times_s']
+        self.assertTrue(all(b-a>=5-1e-8 for a,b in zip(times,times[1:])))
+        self.assertEqual(times[-1],result['time_s'])
+        blocked = _capture_shortcuts(seed,lambda a,b:a[1]!=0 or b[1]!=0 or a[0]>=6,2,5)
+        self.assertEqual(blocked,seed)
+
+    def test_counts_and_frontier(self):
+        result = optimize_joint(POINTS,**{**OPTIONS,'gcp_count':(3,6)},surface_at=lambda x,y:0)
+        rows = result['matrix']['rows']
+        for flight in result['matrix']['flights'].values():
+            data = flight['comparison']
+            self.assertEqual(data['surface_known_count'],len(POINTS))
+            for entry in data['methods'].values():
+                self.assertEqual([e['count'] for e in entry['counts']],[3,4,5,6])
+                if entry.get('qualified'):
+                    self.assertEqual(entry['metrics']['target_fraction'],max(
+                        e['metrics']['target_fraction'] for e in entry['counts'] if not e.get('reason')))
+        self.assertTrue(any(r.get('pareto') for r in rows))
+        for row in rows:
+            if row.get('pareto'):
+                self.assertFalse(any(r.get('rank') and r['time_s']<row['time_s'] and
+                    r['metrics']['target_fraction']>=row['metrics']['target_fraction'] for r in rows))
+
+    def test_motion_and_rounding(self):
+        from drone_optimizer import _motion, _polish_trials, _shortcuts
+        nodes = [(0,0),(10,0),(10,10)]
+        seed = _motion(dict(path=nodes,waypoints=nodes,speed_m_s=2,distance_m=20,
+                            elevation_m=40,capture_spacing_m=5))
+        self.assertGreater(seed['time_s'],10)
+        self.assertEqual(_shortcuts([(0,0),(1,1),(0,0),(2,0)],lambda a,b:True,1),
+                         [(0,0),(2,0)])
+        candidates = list(_polish_trials(seed,lambda a,b:True,2,1,
+            lambda cams:[dict(gdop=1,views=len(cams))]))
+        self.assertTrue(any(c['rounded_turns'] for c in candidates))
+        self.assertFalse(list(_polish_trials(seed,lambda a,b:True,2,1,lambda cams:None)))

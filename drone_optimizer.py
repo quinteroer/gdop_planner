@@ -23,7 +23,7 @@ The shortest accepted candidate is reported, without a global-optimum claim.
 from bisect import bisect_right
 from collections import Counter
 from functools import lru_cache
-from itertools import combinations, groupby
+from itertools import combinations, groupby, islice
 import heapq
 import math
 import random
@@ -343,8 +343,7 @@ def _survey_sweeps(points, gap, valid, segment, adaptive):
     mx,my = (sum(p[k] for p in points)/len(points) for k in (0,1))
     centered = [(x-mx,y-my) for x,y,z in points]
     angle = .5*math.atan2(2*sum(x*y for x,y in centered),sum(x*x-y*y for x,y in centered))
-    routes = []
-    for heading in (angle,angle+math.pi/2,math.pi/2,0):
+    def oriented(heading,variable=False):
         c,s = math.cos(heading),math.sin(heading)
         rows = sorted((y*c-x*s,x*c+y*s,(x,y)) for x,y in largest)
         def sweep(variable):
@@ -371,9 +370,20 @@ def _survey_sweeps(points, gap, valid, segment, adaptive):
                 reverse = not reverse
                 i = j
             return nodes
-        routes.append(sweep(False))
-        if len(routes)==1:
-            variable = sweep(True)
+        return sweep(variable)
+
+    delta = .06
+    routes = [oriented(h) for h in (angle,angle+math.pi/2,math.pi/2,0,angle-delta,angle+delta)]
+    variable = oriented(angle,True)
+    # Fit one local quadratic to connected strip lengths, then check the
+    # interpolated heading with the same flight constraints as every seed.
+    if routes[0] and routes[4] and routes[5]:
+        left,center,right = (sum(map(_distance,r,r[1:])) for r in (routes[4],routes[0],routes[5]))
+        curvature = left+right-2*center
+        if curvature > 1e-8:
+            offset = delta*(left-right)/(2*curvature)
+            if 1e-5 < abs(offset) < delta:
+                routes.append(oriented(angle+offset))
     cross = []
     if routes[0] and routes[1]:
         last = routes[0][-1]
@@ -382,7 +392,7 @@ def _survey_sweeps(points, gap, valid, segment, adaptive):
             if bridge:
                 cross = routes[0]+bridge+line[1:]
                 break
-    return routes+[variable,cross]
+    return routes[:4]+[variable,cross]+routes[4:]
 
 
 def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
@@ -842,6 +852,9 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
                                 seeds.append(trial)
                                 lines.append(trial['waypoints'][int(start is not None):len(trial['waypoints'])-int(end is not None)])
                                 seed_distances.append(trial['distance_m'])
+                    for variant in sweeps[6:]:
+                        if len(variant)>1:
+                            keep('sweep',check(wrap(variant),turn_radius))
                     if sweeps[5]:
                         keep('cross',check(wrap(sweeps[5])))
                         if not any(seeds):
@@ -1018,6 +1031,19 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
         settings['min_views'] = max(settings.get('min_views',6),min_views)
         settings.setdefault('ray_step',path_step)
         settings['oblique_max_gsd'] = max_gsd
+        def polish(route, anchored=False):
+            nonlocal elevation
+            elevation = route['elevation_m']
+            clearance_issue.cache_clear()
+            if anchored:
+                return _capture_shortcuts(route,
+                    lambda a,b:segment_valid(a,b) and not clearance_issue(a,b),
+                    path_step,cam['interval_s'],turn_radius)
+            return _polish_trials(route,
+                lambda a,b:segment_valid(a,b) and not clearance_issue(a,b),
+                turn_radius,path_step,lambda cams:_analyze(points,cams,cam,terrain_at,
+                    path_step,(min_views,min_view_spread,max_gdop)))
+
         def supplement(route):
             if not oblique_pass:
                 return route,None
@@ -1027,8 +1053,13 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             return _supplement_oblique(route,points,cam,terrain,surface_at,path_step,survey_bounds,
                 segment_valid,min_clearance,max_photos,max_gsd,oblique_tilt,oblique_distance_factor,settings,
                 strict_surface=True)
+        def progress(name,count):
+            if on_progress:
+                on_progress(dict(stage='counts',flight=name,count=count,maximum=count_max,
+                                 evaluated_routes=evaluated))
+
         best, matrix = _compare_flights(flights,points,cam,boundary,terrain,surface_at,
-            placement_allowed,count_min,count_max,settings,objective,supplement,_joint)
+            placement_allowed,count_min,count_max,settings,objective,supplement,_joint,polish,terrain_at,progress)
         if best:
             oblique_report = best.pop('oblique_report',None)
             if on_progress:
@@ -1700,7 +1731,7 @@ def compare_gcps(points, cameras, *, camera=None, terrain_at=None, surface_at=No
                  image_noise=.5, horizontal_target=.05, vertical_target=.10,
                  reference_height=None, ray_step=2., min_views=6, max_slope=15.,
                  max_incidence=60., marker_size=.25, survey_noise=.02,
-                 monte_carlo=False, refine=False, sensitivity=False, oblique_max_gsd=math.inf, _cells=None):
+                 monte_carlo=False, refine=False, sensitivity=False, oblique_max_gsd=math.inf, _cells=None, _fixed=None, _swap=False):
     """Compare six GCP networks for camera poses in local metric coordinates.
 
     Cameras use (x,y,z) for nadir or (x,y,z,heading_deg,tilt_from_nadir_deg).
@@ -1779,15 +1810,44 @@ def compare_gcps(points, cameras, *, camera=None, terrain_at=None, surface_at=No
     methods = ('greedy','grid','k_medoids','cvt','edge_k_medoids','edge_cvt')
     results = {}
     trials = 100 if monte_carlo else 0
-    for method in methods:
+    for method in (_fixed or methods):
         started = perf_counter()
         selected = (_place_network(method,points,coords,candidates,edge_distances,
                                    count,spacing,cells,bounds,alpha,beta,perimeter,refine)
-                    if len(candidates)>=count else [])
+                    if not _fixed and len(candidates)>=count else [])
+        if _fixed:
+            selected = _fixed[method] if all(i in candidates for i in _fixed[method]) else []
         result = {'indices':selected, 'status':'infeasible','rank':None}
         if len(selected)==count:
             metrics,maps = _network_evaluation(points,cells,selected,descriptors,max_distance,
                                                horizontal_target,vertical_target,survey_noise,trials)
+            if _fixed and _swap:
+                # One local trial per control, keeping the perimeter quota.
+                band = scale/(4*math.sqrt(count))
+                baseline = selected
+                key = _quality(metrics,maps)
+                for k,i in enumerate(baseline):
+                    others = baseline[:k]+baseline[k+1:]
+                    pool = [j for j in candidates if j not in baseline and
+                        (not method.startswith('edge_') or edge_distances[i]>band or edge_distances[j]<=band)
+                        and _distance(points[j],points[i])<=max(5.,spacing)
+                        and all(points[t][:2]!=points[j][:2] and _distance(points[t],points[j])>=spacing
+                                for t in others)]
+                    if not pool:
+                        continue
+                    replacement = min(pool,key=lambda j:sum(cells[j]['local_variance_m2']))
+                    ids = baseline[:k]+[replacement]+baseline[k+1:]
+                    met,mp = _network_evaluation(points,cells,ids,descriptors,max_distance,
+                        horizontal_target,vertical_target,survey_noise,0)
+                    score = _quality(met,mp)
+                    if (score<key and met['coverage_fraction']==1 and
+                            all(not a or b for a,b in zip(maps['within_targets'],mp['within_targets']))):
+                        key,selected,metrics,maps = score,ids,met,mp
+                if selected!=baseline:
+                    result.update(indices=selected,swap_from=baseline)
+                    if trials:
+                        metrics,maps = _network_evaluation(points,cells,selected,descriptors,max_distance,
+                            horizontal_target,vertical_target,survey_noise,trials)
             result.update(status='complete',metrics=metrics,maps=maps)
             if sensitivity:
                 result['sensitivity'] = {
@@ -1810,7 +1870,7 @@ def compare_gcps(points, cameras, *, camera=None, terrain_at=None, surface_at=No
                 max(h/horizontal_target,v/vertical_target) if h is not None and v is not None else math.inf,
                 metrics['max_gcp_distance_m'])
 
-    ranking = sorted((m for m in methods if results[m]['status']=='complete'),key=rank)
+    ranking = sorted((m for m in results if results[m]['status']=='complete'),key=rank)
     for i,method in enumerate(ranking,1):
         results[method]['rank'] = i
     return {'schema_version':2,'cells':cells,'methods':results,'ranking':ranking,
@@ -1868,6 +1928,10 @@ def raster_surface(elevations, columns, rows, width, height, *, origin=(0.,0.), 
         x,y,z = point
         ax,ay,az = camera
         for a,b in zip(cuts,cuts[1:]):
+            # Coincident row and column crossings at a raster corner can
+            # differ by a few floating-point operations after path splitting.
+            if b-a <= 1e-13:
+                continue
             t = (a+b)/2
             height_at_cell = surface(x+t*(ax-x),y+t*(ay-y))
             yield a,b,height_at_cell
@@ -1972,8 +2036,190 @@ def optimize_joint(points, *, include_candidates=True, required_fraction=0.,
                                        limit=max_time_s),**options)
 
 
+def _capture_shortcuts(route, valid, step, interval, radius=0.):
+    """Shortcut only between fixed exposures. Preserve blocked links verbatim."""
+    if route.get('oblique_strip') or len(route['cams'])<2:
+        return route
+    old = route['path']
+    lengths = [0.]
+    for a,b in zip(old,old[1:]):
+        lengths.append(lengths[-1]+_distance(a,b))
+    path = [old[0]]
+    indices = [0]
+    distances = [0.]
+    distance = 0.
+    j = 1
+    changes = bends = 0
+    for i,b in enumerate(route['cams'][1:]+[old[-1]],1):
+        capture = i<len(route['cams'])
+        end = i*route['capture_spacing_m'] if capture else lengths[-1]
+        a = path[-1]
+        interior = []
+        while j<len(old) and lengths[j]<end-1e-8:
+            if _distance(a,old[j])>1e-8 or interior:
+                interior.append(old[j])
+            j += 1
+        direct = _distance(a,b)
+        if (direct>.01 and direct < end-(i-1)*route['capture_spacing_m']-.001
+                and valid(a[:2],b[:2])):
+            link = _densify([a[:2],b[:2]],step)
+            interior = [(x,y,a[2]) for x,y in link[1:-1]]
+            changes += 1
+        elif radius and interior and direct < end-(i-1)*route['capture_spacing_m']-.001:
+            # A direct cut may cross an obstacle. Try a smaller local fillet.
+            link = _round([a[:2]]+[q[:2] for q in interior]+[b[:2]],radius,step)
+            if (sum(map(_distance,link,link[1:])) < end-(i-1)*route['capture_spacing_m']-.001
+                    and all(valid(u,v) for u,v in zip(link,link[1:]))):
+                interior = [(x,y,a[2]) for x,y in link[1:-1]]
+                bends += 1
+        for q in interior+[b]:
+            d = _distance(path[-1],q)
+            if d>1e-10:
+                distance += d
+                path.append(q)
+        if capture:
+            indices.append(len(path)-1)
+            distances.append(distance)
+    if not (changes or bends) or distance>=route['distance_m']-.01:
+        return route
+    if any(not valid(a[:2],b[:2]) for a,b in zip(path,path[1:])):
+        return route
+    trial = _motion(dict(route,path=path,waypoints=[q[:2] for q in path],
+        capture_distances_m=distances,distance_m=distance,shortcut_links=changes,
+        rounded_turns=bool(bends),rounded_links=bends))
+    # Stretch short capture intervals to respect the camera's minimum cycle.
+    times = trial['path_times_s']
+    delay = 0.
+    for a,b in zip(indices,indices[1:]):
+        if a==b:
+            return route
+        duration = times[b]-(times[a]-delay)
+        extra = max(0.,interval-duration)
+        for k in range(a+1,b+1):
+            times[k] += delay+extra*(k-a)/(b-a)
+        delay += extra
+    for k in range(indices[-1]+1,len(times)):
+        times[k] += delay
+    trial['time_s'] = times[-1]
+    trial['capture_times_s'] = [times[k] for k in indices]
+    return trial if trial['time_s']<=route['time_s']+1e-7 else route
+
+
+def _motion(route, acceleration=2.0):
+    """Rest-to-rest estimate with curvature speed limits and two speed passes."""
+    path = [route['path'][0]]
+    for point in route['path'][1:]:
+        if _distance(point,path[-1]) > 1e-10:
+            path.append(point)
+    lengths = [_distance(a,b) for a,b in zip(path,path[1:])]
+    cruise = route['speed_m_s']
+    speeds = [0.]
+    for a,b,c,u,v in zip(path,path[1:],path[2:],lengths,lengths[1:]):
+        cosine = sum((b[i]-a[i])*(c[i]-b[i]) for i in (0,1))/(u*v)
+        # A sharp vertex requires a stop. Sampled curves use circumradius.
+        if cosine < .5:
+            speeds.append(0.)
+        elif cosine >= 1-1e-10:
+            speeds.append(cruise)
+        else:
+            radius = _distance(a,c)/(2*math.sqrt(1-cosine*cosine))
+            speeds.append(min(cruise,math.sqrt(acceleration*radius)))
+    speeds.append(0.)
+    for i,d in enumerate(lengths):
+        speeds[i+1] = min(speeds[i+1],math.sqrt(speeds[i]**2+2*acceleration*d))
+    for i in reversed(range(len(lengths))):
+        speeds[i] = min(speeds[i],math.sqrt(speeds[i+1]**2+2*acceleration*lengths[i]))
+    times = [0.]
+    for d,u,v in zip(lengths,speeds,speeds[1:]):
+        peak = min(cruise,math.sqrt(acceleration*d+(u*u+v*v)/2))
+        coast = max(0.,d-(2*peak**2-u*u-v*v)/(2*acceleration))
+        times.append(times[-1]+(2*peak-u-v)/acceleration+coast/peak)
+    return dict(route,path=path,path_times_s=times,time_s=times[-1],
+                acceleration_m_s2=acceleration)
+
+
+def _shortcuts(nodes, valid, fraction):
+    """Pull corners toward their chord, including exact out-and-back spikes."""
+    result = []
+    for point in nodes:
+        if result and point == result[-1]:
+            continue
+        result.append(point)
+        while len(result)>=3:
+            a,b,c = result[-3:]
+            u,v = _distance(a,b),_distance(b,c)
+            if u+v-_distance(a,c) < .01 or not valid(a,c):
+                break
+            if fraction < 1 and a!=c:
+                mid = tuple((x*v+y*u)/(u+v) for x,y in zip(a,c))
+                new = tuple(x+(y-x)*fraction for x,y in zip(b,mid))
+                if valid(a,new) and valid(new,c):
+                    result[-2] = new
+                break
+            result[-2:] = [] if a==c else [c]
+    return result
+
+
+def _polish_trials(seed, valid, radius, step, analyze):
+    """Bounded, shortest-first search. Preserve both mission endpoints."""
+    if seed.get('oblique_strip'):
+        return
+    original = seed['waypoints']
+    trials = {}
+    for fraction in (1.,.25,.075,0.):
+        nodes = _shortcuts(original,valid,fraction) if fraction else original
+        if len(nodes)<2:
+            continue
+        for trim in dict.fromkeys((radius,min(radius,1.),0.)):
+            path = _round(nodes,trim,step)
+            distance = sum(map(_distance,path,path[1:]))
+            if (distance >= seed['distance_m']-.01 or distance < .001 or
+                    any(not valid(a,b) for a,b in zip(path,path[1:]))):
+                continue
+            trials.setdefault(round(distance,6),(nodes,trim,path,distance))
+    z = seed['elevation_m']
+    for nodes,trim,path,distance in sorted(trials.values(),key=lambda v:v[-1]):
+        cams = [(x,y,z) for x,y in _photos(path,seed['capture_spacing_m'])]
+        analysis = analyze(cams)
+        if analysis is None:
+            continue
+        trial = _motion(dict(seed,waypoints=nodes,path=[(x,y,z) for x,y in path],
+            cams=cams,analysis=analysis,rounded_turns=trim>0,distance_m=distance,
+            gdop_heatmap=[a['gdop'] for a in analysis],gdop_view_counts=[a['views'] for a in analysis]))
+        if trial['time_s'] <= seed['time_s']:
+            yield trial
+
+
+def _quality(metrics,maps):
+    errors = sorted((math.hypot(h,v) for h,v in zip(maps['horizontal_sigma_m'],
+        maps['vertical_sigma_m']) if h is not None),reverse=True)
+    n = max(1,math.ceil(len(errors)*.05))
+    metrics['tail_m'] = sum(errors[:n])/n
+    metrics['rms_m'] = math.sqrt(sum(v*v for v in errors)/max(1,len(errors)))
+    return (-metrics['target_fraction'],-metrics['observable_coverage_fraction'],
+            metrics['tail_m'],metrics['rms_m'])
+
+
+def _surface_map(data, points, poses, camera, surface):
+    settings = data['settings']
+    known = []
+    for i,(x,y,_) in enumerate(points):
+        h = surface(x,y)
+        data['cells'][i].update(surface_views=None,surface_gdop=None)
+        if h is not None and math.isfinite(h):
+            known.append((i,(x,y,h)))
+    measured = _cell_measurements([p for _,p in known],poses,camera,surface,surface,
+        data['ray_step_m'],settings['reference_height_m'],settings['image_noise_px'],
+        math.cos(math.radians(settings['max_incidence_deg'])),settings['marker_size_m'])
+    total = 0
+    for (i,_),cell in zip(known,measured):
+        data['cells'][i].update(surface_views=cell['visible_views'],surface_gdop=cell['weighted_gdop'])
+        total += cell['observable']
+    data.update(surface_observable_fraction=total/len(points),surface_known_count=len(known))
+
+
 def _compare_flights(flights, points, camera, boundary, terrain, surface, allowed,
-                     low, high, settings, objective, supplement, policy):
+                     low, high, settings, objective, supplement, policy, polish, terrain_at_for_analysis, progress):
     rows, routes, cache = [], {}, {}
     methods = ('greedy','grid','k_medoids','cvt','edge_k_medoids','edge_cvt')
     if 'count' in settings:
@@ -1995,35 +2241,102 @@ def _compare_flights(flights, points, camera, boundary, terrain, surface, allowe
                 route['analysis'] = _analyze(points,poses,camera,terrain,settings['ray_step'])
             opts = dict(settings)
             opts.setdefault('reference_height',route['altitude_m'])
-            chosen, cells = {}, None
-            for count in range(low,high+1):
-                data = compare_gcps(points,poses,camera=camera,terrain_at=terrain,
-                    surface_at=surface,boundary=boundary,allowed=allowed,count=count,
-                    _cells=cells,**opts)
-                if cells is None:
-                    cells = data['cells']
-                    shared = data
-                for m, entry in data['methods'].items():
-                    if m in chosen and chosen[m].get('qualified'):
+            original = _motion(route)
+            route = polish(original,anchored=True)
+
+            def score_for(current,entry):
+                quality = _quality(entry['metrics'],entry['maps'])
+                cost = dict(time=current['time_s'],distance=current['distance_m'],
+                    height=current['altitude_m'],gcp_count=entry['count'],observability=quality[1])[objective]
+                return ((cost,)+quality if policy['required'] else
+                    quality[:2]+(cost,)+quality[2:])+(current['time_s'],entry['count'])
+
+            def compare(current,count,cells=None,fixed=None,swap=False):
+                return compare_gcps(points,current.get('capture_poses',current['cams']),
+                    camera=camera,terrain_at=terrain,surface_at=surface,boundary=boundary,
+                    allowed=allowed,count=count,_cells=cells,_fixed=fixed,_swap=swap,**opts)
+
+            def sweep_counts(current,cells=None):
+                chosen = {}
+                summaries = {m:[] for m in methods}
+                def order(entry):
+                    return ('qualified' not in entry,'metrics' not in entry,entry.get('score'))
+
+                for count in range(low,high+1):
+                    progress(name,count)
+                    data = compare(current,count,cells)
+                    if cells is None:
+                        cells = data['cells']
+                    for m,entry in data['methods'].items():
+                        entry['count'] = count
+                        metrics = entry.get('metrics')
+                        if metrics:
+                            if metrics['coverage_fraction'] < 1:
+                                entry['reason'] = 'Control radius exceeded'
+                            elif metrics['target_fraction'] < policy['required']:
+                                entry['reason'] = 'Accuracy coverage below minimum'
+                            elif policy['limit'] and current['time_s'] > policy['limit']:
+                                entry['reason'] = 'Time limit exceeded'
+                            else:
+                                entry['qualified'] = True
+                            entry['score'] = score_for(current,entry)
+                        if m not in chosen or order(entry)<order(chosen[m]):
+                            chosen[m] = entry
+                        summaries[m].append({k:v for k,v in entry.items() if k in
+                                             ('count','metrics','reason','indices')})
+                for m,entry in chosen.items():
+                    entry['counts'] = summaries[m]
+                data['methods'] = chosen
+                data['settings'].update(count_range=[low,high])
+                data['settings'].pop('count',None)
+                return data
+
+            data = sweep_counts(route)
+            checks = 0
+            feasible = [m for m in methods if data['methods'][m].get('qualified')]
+            leader = min(feasible,key=lambda m:data['methods'][m]['score']) if feasible else None
+            for trial in islice(polish(original),4):
+                checks += 1
+                trial = polish(trial,anchored=True)
+                if trial['distance_m']>=route['distance_m'] or trial['time_s']>route['time_s']:
+                    continue
+                cells = None
+                if leader:
+                    old = data['methods'][leader]
+                    probe = compare(trial,old['count'],fixed={leader:old['indices']})
+                    cells = probe['cells']
+                    fixed = probe['methods'][leader]
+                    if ('metrics' not in fixed or any(a['observable'] and not b['observable']
+                            for a,b in zip(data['cells'],cells)) or
+                            any(a and not b for a,b in zip(old['maps']['within_targets'],
+                                                           fixed['maps']['within_targets']))):
                         continue
-                    entry['count'] = count
-                    metrics = entry.get('metrics')
-                    if metrics:
-                        if metrics['coverage_fraction'] < 1:
-                            entry['reason'] = 'Control radius exceeded'
-                        elif metrics['target_fraction'] < policy['required']:
-                            entry['reason'] = 'Accuracy coverage below minimum'
-                        elif policy['limit'] and route['time_s'] > policy['limit']:
-                            entry['reason'] = 'Time limit exceeded'
-                        else:
-                            entry['qualified'] = True
-                    if m not in chosen or metrics or 'metrics' not in chosen[m]:
-                        chosen[m] = entry
-                if count>=data['eligible_count'] or all(e.get('qualified') for e in chosen.values()):
-                    break
-            data = dict(shared,methods=chosen)
-            data['settings'] = dict(data['settings'], count_range=[low,high])
-            data['settings'].pop('count',None)
+                candidate = sweep_counts(trial,cells)
+                winners = [e for e in candidate['methods'].values() if e.get('qualified')]
+                if not winners:
+                    continue
+                new = min(winners,key=lambda e:e['score'])
+                if leader and (new['score']>old['score'] or any(a and not b for a,b in
+                        zip(old['maps']['within_targets'],new['maps']['within_targets']))):
+                    continue
+                route,data = trial,candidate
+                break
+            if not report:
+                route['analysis'] = _analyze(points,route['cams'],camera,terrain_at_for_analysis,
+                                              settings['ray_step'])
+            route['cleanup'] = dict(before_m=original['distance_m'],before_s=original['time_s'],
+                saved_m=original['distance_m']-route['distance_m'],checks=checks,
+                oblique_locked=bool(original.get('oblique_strip')))
+            for m,entry in data['methods'].items():
+                if not entry.get('qualified'):
+                    continue
+                improved = compare(route,entry['count'],data['cells'],{m:entry['indices']},True)['methods'][m]
+                if 'swap_from' in improved:
+                    entry.update(improved)
+                    entry['score'] = score_for(route,entry)
+                    entry['counts'][entry['count']-low].update(indices=entry['indices'],metrics=entry['metrics'])
+            if surface and policy['full']:
+                _surface_map(data,points,route.get('capture_poses',route['cams']),camera,surface)
             # Strip temporary seed control values from the shared flight.
             for field in ('gcps','gcp_indices','gcp_values','gcp_view_counts','mean_gdop',
                           'max_gcp_distance','gcp_count'):
@@ -2037,28 +2350,20 @@ def _compare_flights(flights, points, camera, boundary, terrain, surface, allowe
             if not entry.get('qualified'):
                 row['reason'] = entry['reason']
                 continue
-            metrics = row['metrics']
-            errors = sorted((math.hypot(h,v) for h,v in zip(entry['maps']['horizontal_sigma_m'],
-                entry['maps']['vertical_sigma_m']) if h is not None),reverse=True)
-            n = max(1,math.ceil(len(errors)*.05))
-            metrics['tail_m'] = sum(errors[:n])/n
-            metrics['rms_m'] = math.sqrt(sum(v*v for v in errors)/len(errors))
-            cost = dict(time=route['time_s'],distance=route['distance_m'],
-                        height=route['altitude_m'],gcp_count=entry['count'],
-                        observability=-metrics['observable_coverage_fraction'])[objective]
-            quality = (-metrics['target_fraction'],-metrics['observable_coverage_fraction'])
-            row['score'] = ((cost,)+quality if policy['required'] else quality+(cost,)) + (
-                metrics['tail_m'],metrics['rms_m'],route['time_s'],entry['count'])
+            row['score'] = entry['score']
     ranked = sorted((row for row in rows if 'score' in row),key=lambda r:r['score'])
     for rank,row in enumerate(ranked,1):
         row['rank'] = rank
+        t,q = row['time_s'],row['metrics']['target_fraction']
+        row['pareto'] = not any(r['time_s']<=t and r['metrics']['target_fraction']>=q and
+            (r['time_s']<t or r['metrics']['target_fraction']>q) for r in ranked)
     for name, route in routes.items():
         data = route['comparison']
         order = [r['method'] for r in ranked if r['flight']==name]
         data.update(ranking=order,winner=order[0] if order else None)
         for m, entry in data['methods'].items():
             entry['rank'] = order.index(m)+1 if m in order else None
-    matrix = dict(rows=rows,flights=routes)
+    matrix = dict(rows=rows,flights=routes,unique_flights=len(cache),required_fraction=policy['required'])
     if not ranked:
         return None,matrix
     winner = ranked[0]
