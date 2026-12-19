@@ -1,6 +1,37 @@
 # Flight and GCP Planner
 
-The visualizer runs the callable Python geometric optimizer in a browser worker. It searches GCP-pair midpoints, reorders waypoints using nearest-neighbour and 2-opt, removes detours, and evaluates rounded turns. Visualizer route seeds cover the bounding extent of the supplied terrain samples rather than empty orthomosaic margins. Refinement evaluates the largest shortcuts first, distributes equal-gain attempts across the route, and reserves work for every feasible alternative. Every accepted route passes the sampled photo-coverage and GDOP checks.
+The browser calls `optimize_joint` in a Pyodide worker. The standalone
+ArcGIS tool calls `optimize_arcgis` in the same file. Both evaluate the
+same 6 Ã— 6 search given identical inputs. ArcGIS writes only gdop-plan.json
+with the winning route, control network, sampled points and diagnostics.
+Point the five-parameter script tool directly at drone_optimizer.py.
+The original optimize and compare_gcps APIs remain available for legacy callers.
+
+## Joint search
+
+The six flight rows use a fixed lawnmower, axis and direction search,
+terrain-dependent line spacing at constant elevation, perpendicular grids,
+a weak-area strip chosen by squared GDOP reduction per second, and a
+hybrid that removes detours subject to coverage and peak GDOP checks.
+Each row retains one bounded finalist across requested altitudes. Strategies
+can coincide. Each flight tests greedy, grid, K-medoids, CVT and the two
+edge-anchored methods. A range uses the first qualifying count per method.
+Control radius, eligibility and spacing are mandatory. Set required_fraction
+in Python to impose a minimum accuracy fraction and prioritize cost among
+qualifiers. Otherwise maximize predicted target coverage and observable
+fraction first, then the requested objective (default time), worst 5% and
+RMS 3D uncertainty on observable cells. Optional max_time_s caps modeled
+time. All time estimates use distance / speed. Wind, acceleration, reserve
+energy and actual field accuracy still need independent checks.
+
+The visualizer lists all 36 rows including rejection reasons. Use the pair
+selector for computed maps and the full JSON download for all results.
+Join rows to flights[flight].comparison.methods[method] and use indices
+into points. Missing routes and impossible networks have no geometry to
+display. A null plan means no qualifying pair. The search gives a bounded
+recommendation, with no global optimality guarantee.
+
+Run `python -m unittest test_joint` for focused regression tests.
 
 ## Open the visualizer
 
@@ -65,7 +96,7 @@ if plan is not None:
 
 All coordinates and distances are local metres. Direct Python callers can set `use_sample_bounds=True` to seed routes around their known terrain samples. Otherwise the supplied width and height retain their rectangular mission extent. The Python function also accepts `gcp_allowed(point)` for a hard placement filter and `surface_at(x,y)` for surface-aware GCP observation visibility. The Python docstring documents camera parameters, optional start/end transit positions, a separate simple flight boundary, terrain callbacks, progress callbacks, and the search budget. `plan` is null when the sampled search finds no accepted route. Python raises ValueError for invalid settings.
 
-## GDOP Planner V2
+## GDOP Planner V2 legacy single-flight API
 
 The flight search still produces its original route, photos, and GCP fields.
 The comparison runs once on the accepted photos and uses the same candidates,
@@ -85,8 +116,8 @@ and GCP CSV keep their existing columns. The GCP CSV uses the displayed network.
 
 ### Standalone Python and ArcGIS
 
-Keep `drone_optimizer.py` beside the ArcGIS Pro script-tool wrapper. All
-ArcPy calls belong in the wrapper. The optimizer takes local metric data and
+Use `drone_optimizer.py` directly or call its run_arcgis_tool function. All
+ArcPy calls are confined to that function. The optimizer takes local metric data and
 can run in ordinary Python without ArcPy, a browser, a server, or additional
 required packages. NumPy speeds up large clustering assignments when
 available.
@@ -132,75 +163,8 @@ about 3 m intervals to keep route planning bounded. The callbacks still use
 the source raster cells.
 
 ```python
-import json
-import math
-from pathlib import Path
-from statistics import median
-
-import arcpy
-from drone_optimizer import optimize, raster_surface, export_gcp_comparison
-
-
-def read_heights(raster):
-    rows = arcpy.RasterToNumPyArray(raster, nodata_to_value=-9999)[::-1]
-    if rows.ndim != 2:
-        raise ValueError("Use a single-band elevation raster")
-    return rows
-
-
-def southwest_center(raster):
-    return (raster.extent.XMin + raster.meanCellWidth / 2,
-            raster.extent.YMin + raster.meanCellHeight / 2)
-
-
-def height_callback(raster, data, map_origin, source):
-    rows, cols = data.shape
-    west, south = southwest_center(raster)
-    values = [float(z) if math.isfinite(z) and z != -9999 else None
-              for z in data.flat]
-    return raster_surface(
-        values, cols, rows, (cols - 1) * raster.meanCellWidth,
-        (rows - 1) * raster.meanCellHeight,
-        origin=(west - map_origin[0], south - map_origin[1]), source=source,
-    )
-
-
-dtm = arcpy.Raster(arcpy.GetParameterAsText(0))
-dsm_path = arcpy.GetParameterAsText(1)
-folder = Path(arcpy.GetParameterAsText(2))
-oblique = bool(arcpy.GetParameter(3))
-map_origin = southwest_center(dtm)
-dtm_data = read_heights(dtm)
-rows, cols = dtm_data.shape
-dx, dy = dtm.meanCellWidth, dtm.meanCellHeight
-step_x, step_y = max(1, math.ceil(3 / dx)), max(1, math.ceil(3 / dy))
-sample_cols = sorted(set(range(0, cols, step_x)) | {cols - 1})
-sample_rows = sorted(set(range(0, rows, step_y)) | {rows - 1})
-terrain_at = height_callback(dtm, dtm_data, map_origin, dtm.name)
-points = [(i * dx, j * dy, z) for j in sample_rows for i in sample_cols
-          if (z := terrain_at(i * dx, j * dy)) is not None]
-surface_at = None
-if dsm_path:
-    dsm = arcpy.Raster(dsm_path)
-    surface_at = height_callback(dsm, read_heights(dsm), map_origin, dsm.name)
-
-result = optimize(
-    points, width=(cols - 1) * dx, height=(rows - 1) * dy,
-    ground=median(p[2] for p in points), altitudes=range(35, 66, 5),
-    terrain_at=terrain_at, surface_at=surface_at,
-    gcp_count=(3, 12), max_gsd=.015, max_route_evaluations=25,
-    use_sample_bounds=True, comparison={}, oblique_pass=oblique,
-)
-crs_wkt = dtm.spatialReference.exportToString()
-plan_path = folder / "gdop-plan.json"
-with plan_path.open("w", encoding="utf-8") as stream:
-    json.dump({"origin_m": map_origin, "crs_wkt": crs_wkt, **result},
-              stream, allow_nan=False)
-arcpy.SetParameterAsText(4, str(plan_path))
-if result["plan"] is None:
-    arcpy.AddWarning(f"No route met the supplied limits. See {plan_path} for diagnostics.")
-else:
-    export_gcp_comparison(result, folder, origin=map_origin, crs=crs_wkt)
+from drone_optimizer import run_arcgis_tool
+run_arcgis_tool()
 ```
 
 For a Python toolbox (`.pyt`), use the tool's `Parameter` objects inside
@@ -385,7 +349,7 @@ Distance to control and GDOP are planning metrics. Validate mapping accuracy wit
 
 ## Record a model orbit
 
-In 3D terrain, choose an orbit length (15, 30 or 60 seconds) and select **Record orbit · 1080p MP4**. The recording renders at 1920 × 1080 with a target of 30 fps and 12 Mbps, independently of the display size. It makes one full revolution at the current tilt and zoom, centers the model, and includes visible GCP, route and heatmap overlays. A preview appears over the map during recording; the original camera is preserved. Encoding and frame rate depend on the device.
+In 3D terrain, choose an orbit length (15, 30 or 60 seconds) and select **Record orbit Â· 1080p MP4**. The recording renders at 1920 Ã— 1080 with a target of 30 fps and 12 Mbps, independently of the display size. It makes one full revolution at the current tilt and zoom, centers the model, and includes visible GCP, route and heatmap overlays. A preview appears over the map during recording; the original camera is preserved. Encoding and frame rate depend on the device.
 
 Keep the tab visible until the MP4 downloads. **Cancel recording** discards the recording; hiding the tab also cancels it. Browsers without native MP4 encoding show an explanatory message rather than exporting a renamed WebM. No microphone or screen-capture permissions are required. Serve the app through localhost or HTTPS as usual.
 

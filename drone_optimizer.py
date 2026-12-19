@@ -281,7 +281,7 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
              max_route_evaluations=None, on_progress=None,
              gcp_allowed=None, surface_at=None, use_sample_bounds=False,
              comparison=None, quality_distance_factor=1.6,
-             oblique_pass=False, oblique_tilt=25., oblique_distance_factor=1.6):
+             oblique_pass=False, oblique_tilt=25., oblique_distance_factor=1.6, _joint=None):
     """Return {'plan': dict or None, 'points': list, 'diagnostics': dict}.
 
     All coordinates and distances are local metres. Camera defaults model the
@@ -332,7 +332,9 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
     if not math.isfinite(oblique_distance_factor) or oblique_distance_factor<1:
         raise ValueError('Oblique distance factor must be at least one')
     oblique_report = None
-    quality_search = objective == 'observability'
+    joint = _joint is not None
+    flights = dict.fromkeys(('lawnmower','sweep','terrain','cross','information','hybrid'))
+    quality_search = not joint and objective == 'observability'
     quality_candidates = []
     quality_report = None
     def rank(plan):
@@ -545,6 +547,12 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             if any(not segment_valid(a,b) for a,b in zip(path,path[1:])):
                 failures['rounded_boundary'] += 1
                 return None
+            if joint and surface_at:
+                for x,y in path:
+                    z = surface_at(x,y)
+                    if z is None or not math.isfinite(z) or elevation-z < min_clearance:
+                        failures['surface_clearance'] += 1
+                        return None
             if terrain_at is not None:
                 for x,y in path:
                     z = terrain_at(x,y)
@@ -562,19 +570,19 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
                 return None
             gcp_analysis=analysis
             eligible=placement_allowed[:]
-            if surface_at is not None:
+            if surface_at is not None and not joint:
                 gcp_analysis=_analyze(points,photos,cam,surface_at,path_step,occlusion_tolerance=.5)
                 eligible=[allowed and r['views']>=min_views and r['view_spread_deg']>=min_view_spread and r['gdop']<=max_gdop
                           for allowed,r in zip(placement_allowed,gcp_analysis)]
-            for count in range(count_min,min(count_max,len(points))+1):
+            for count in ([1] if joint else range(count_min,min(count_max,len(points))+1)):
                 indices = _select_gcps(points,gcp_analysis,count,min_gcp_spacing,exclusions,eligible)
                 if not indices:
                     continue
                 distances = [min(_distance(p,points[i]) for i in indices) for p in points]
-                if max(distances) > max_gcp_distance:
+                if not joint and max(distances) > max_gcp_distance:
                     continue
                 distance = sum(_distance(a,b) for a,b in zip(path,path[1:]))
-                if on_progress is not None:
+                if on_progress is not None and not joint:
                     target = points[indices[0]]
                     geometry = _analyze([target],photos,cam,surface_at or terrain_at,path_step,
                                         occlusion_tolerance=.5 if surface_at else .05,
@@ -633,6 +641,100 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             if end is not None:
                 nodes.append(tuple(end))
             grids.append(nodes)
+        if joint:
+            # A seed only needs camera feasibility. GCP feasibility is evaluated
+            # independently for every method, never gated by greedy placement.
+            cache = {}
+            def check(nodes, radius=0):
+                key = (tuple(nodes), radius)
+                if key not in cache:
+                    cache[key] = evaluate(nodes, radius)
+                return cache[key]
+
+            def keep(name, trial):
+                if trial and (not flights[name] or rank(trial) < rank(flights[name])):
+                    flights[name] = trial
+
+            def wrap(lines):
+                return ([tuple(start)] if start is not None else []) + lines + (
+                    [tuple(end)] if end is not None else [])
+
+            lines = [g[int(start is not None):len(g)-int(end is not None)] for g in grids]
+            seeds = [check(g) for g in grids]
+            keep('lawnmower', seeds[0])
+            for seed in seeds:
+                if seed:
+                    seed_distances.append(seed['distance_m'])
+                    keep('sweep',seed)
+            # Vary line spacing using the highest terrain in each local swath.
+            adaptive = []
+            x = west
+            while True:
+                ends = [(x,y) for y in (south,north) if _inside((x,y),flight_boundary)]
+                adaptive.extend(ends[::-1] if len(adaptive)%4 else ends)
+                if x >= east:
+                    break
+                reach = gap_x*(elevation-lowest)/(elevation-highest)
+                peak = max((p[2] for p in points if abs(p[0]-x)<=reach), default=highest)
+                x = min(east,x+gap_x*(elevation-peak)/(elevation-highest))
+            keep('terrain',check(wrap(adaptive),turn_radius))
+            if all(lines):
+                for primary,secondary in (lines,lines[::-1]):
+                    extra = min((secondary,secondary[::-1]),key=lambda a:travel(primary[-1],a[0]))
+                    keep('cross',check(wrap(primary+extra),turn_radius))
+            for line in lines:
+                keep('sweep',check(wrap(line),turn_radius))
+                keep('sweep',check(wrap(line[::-1]),turn_radius))
+            valid = [r for r in seeds if r]
+            if not valid:
+                continue
+            base = min(valid,key=rank)
+            # Target the weakest GDOP samples with a perpendicular strip.
+            # Score the actual reduction in mean squared GDOP per added second.
+            def loss(route):
+                return sum(a['gdop']**2 for a in route['analysis'])/len(points)
+            weak = sorted(range(len(points)),key=lambda i:-base['analysis'][i]['gdop'])
+            primary = lines[seeds.index(base)]
+            axis = int(base is seeds[0])
+            chosen = set()
+            info = base
+            gain = 0.
+            for i in weak:
+                level = points[i][axis]
+                if any(abs(level-v)<spacing for v in chosen):
+                    continue
+                chosen.add(level)
+                strip = ([(west,level),(east,level)] if axis else [(level,south),(level,north)])
+                if all(_inside(v,flight_boundary) for v in strip):
+                    strip.sort(key=lambda v:travel(primary[-1],v))
+                    trial = check(wrap(primary+strip),turn_radius)
+                    if trial:
+                        delta = (loss(base)-loss(trial))/max(.01,trial['time_s']-base['time_s'])
+                        if delta>gain:
+                            gain,info = delta,trial
+                if len(chosen)>=4:
+                    break
+            if flights['information'] is None or loss(info)<loss(flights['information']):
+                flights['information'] = info
+            # Prune waypoint detours while preserving camera checks and
+            # the worst GDOP of the information-enhanced seed.
+            hybrid = info
+            ceiling = max(a['gdop'] for a in info['analysis'])
+            for _ in range(improvement_passes):
+                nodes = hybrid['waypoints']
+                choices = sorted(range(1,len(nodes)-1),key=lambda k:
+                    travel(nodes[k-1],nodes[k+1])-travel(nodes[k-1],nodes[k])-travel(nodes[k],nodes[k+1]))
+                for k in choices:
+                    if max_route_evaluations and altitude_evaluations>=max_route_evaluations:
+                        break
+                    trial = check(nodes[:k]+nodes[k+1:],turn_radius)
+                    if trial and rank(trial)<rank(hybrid) and max(a['gdop'] for a in trial['analysis'])<=ceiling:
+                        hybrid = trial
+                        break
+                else:
+                    break
+            keep('hybrid',hybrid)
+            continue
         candidates = []
         for nodes in grids:
             seed = evaluate(nodes,0)
@@ -743,6 +845,37 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
                     alternative = evaluate(nodes,turn_radius,supplemental=True)
                     if alternative is not None:
                         quality_candidates.append((name,alternative))
+    if joint:
+        settings = dict(comparison or {})
+        terrain = settings.pop('terrain_at',None) or terrain_at or _sample_surface(terrain_points)
+        settings['max_distance'] = min(settings.get('max_distance') or max_gcp_distance,max_gcp_distance)
+        settings['spacing'] = max(settings.get('spacing',0),min_gcp_spacing)
+        settings['min_views'] = max(settings.get('min_views',6),min_views)
+        settings.setdefault('ray_step',path_step)
+        settings['oblique_max_gsd'] = max_gsd
+        def supplement(route):
+            if not oblique_pass:
+                return route,None
+            ids = _select_gcps(points,route['analysis'],count_min,min_gcp_spacing,
+                               exclusions,placement_allowed)
+            route = dict(route,gcp_indices=ids or route['gcp_indices'])
+            return _supplement_oblique(route,points,cam,terrain,surface_at,path_step,survey_bounds,
+                segment_valid,min_clearance,max_photos,max_gsd,oblique_tilt,oblique_distance_factor,settings)
+        best, matrix = _compare_flights(flights,points,cam,boundary,terrain,surface_at,
+            placement_allowed,count_min,count_max,settings,objective,supplement,_joint)
+        if best:
+            oblique_report = best.pop('oblique_report',None)
+            if on_progress:
+                i = best['gcp_indices'][0]
+                geometry = _analyze([points[i]],best.get('capture_poses',best['cams']),cam,
+                    surface_at or terrain,path_step,include_geometry=True)[0]
+                on_progress(dict(evaluated_routes=evaluated,altitude_m=best['altitude_m'],
+                    stage='feasible',path=best['path'],gcps=best['gcps'],target=points[i],
+                    cameras=geometry.get('cameras',[]),matrix=geometry.get('matrix'),
+                    gdop=geometry['gdop'] if math.isfinite(geometry['gdop']) else None,
+                    distance_m=best['distance_m'],candidates=[
+                        dict(point=p,gdop=v,eligible=a) for p,v,a in zip(
+                            points,best['gdop_heatmap'],placement_allowed)]))
     if best is not None and quality_search:
         settings = comparison or {}
         quality_terrain = settings.get('terrain_at') or terrain_at or _sample_surface(terrain_points)
@@ -756,7 +889,7 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
                         midpoints_retained_as_waypoints=[], midpoint_passage=[
                             {'point':p,'nearest_path_sample_m':min(_distance(p,q) for q in best['path'])}
                             for p in midpoints])
-    if best is not None:
+    if best is not None and not joint:
         options = dict(comparison or {})
         options.setdefault('count',best['gcp_count'])
         options.setdefault('max_distance',max_gcp_distance)
@@ -774,8 +907,8 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
             best['comparison'] = compare_gcps(
                 points,poses,camera=cam,boundary=boundary,terrain_at=comparison_terrain,
                 surface_at=surface_at,allowed=placement_allowed,spacing=min_gcp_spacing,**options)
-    return {'plan':best,'points':points,'diagnostics':{'evaluated_routes':evaluated,'rejections':dict(failures),
-            'optimality':('Best scored finalist found by bounded flight geometry search' if quality_search
+    return {'plan':best, **({'matrix':matrix} if joint and _joint['full'] else {}),'points':points,'diagnostics':{'evaluated_routes':evaluated,'rejections':dict(failures),
+            'optimality':('Bounded 6 x 6 search' if joint else 'Best scored finalist found by bounded flight geometry search' if quality_search
                           else 'Shortest accepted candidate found by bounded geometric search'),
             'objective':objective,
             **({'oblique_pass':oblique_report} if oblique_report is not None else {}),
@@ -1394,7 +1527,7 @@ def compare_gcps(points, cameras, *, camera=None, terrain_at=None, surface_at=No
                  image_noise=.5, horizontal_target=.05, vertical_target=.10,
                  reference_height=None, ray_step=2., min_views=6, max_slope=15.,
                  max_incidence=60., marker_size=.25, survey_noise=.02,
-                 monte_carlo=False, refine=False, sensitivity=False, oblique_max_gsd=math.inf):
+                 monte_carlo=False, refine=False, sensitivity=False, oblique_max_gsd=math.inf, _cells=None):
     """Compare six GCP networks for camera poses in local metric coordinates.
 
     Cameras use (x,y,z) for nadir or (x,y,z,heading_deg,tilt_from_nadir_deg).
@@ -1443,7 +1576,7 @@ def compare_gcps(points, cameras, *, camera=None, terrain_at=None, surface_at=No
     if boundary is not None:
         boundary = list(boundary)
     start = perf_counter()
-    cells = list(_cell_measurements(points,cameras,cam,terrain,surface_at or terrain,
+    cells = _cells or list(_cell_measurements(points,cameras,cam,terrain,surface_at or terrain,
                                     ray_step,reference_height,image_noise,
                                     math.cos(math.radians(max_incidence)),marker_size,oblique_max_gsd))
     candidates = []
@@ -1637,3 +1770,210 @@ def export_gcp_comparison(result, destination, *, origin=(0.,0.), crs=None,
         for method,entry in comparison['methods'].items():
             for key,values in entry.get('maps',{}).items():
                 write_raster(method+'_'+key,values)
+
+
+def optimize_arcgis(points, **options):
+    """Evaluate all pairings and return only the top feasible plan."""
+    return optimize_joint(points, include_candidates=False, **options)
+
+
+def optimize_joint(points, *, include_candidates=True, required_fraction=0.,
+                   max_time_s=None, **options):
+    """Search six flight families and six networks per flight.
+
+    required_fraction is the minimum fraction of all cells satisfying both
+    uncertainty targets and the control radius. Zero ranks by achieved quality.
+    """
+    if not 0 <= required_fraction <= 1 or (max_time_s is not None and
+            (not math.isfinite(max_time_s) or max_time_s <= 0)):
+        raise ValueError('Invalid required fraction or flight time limit')
+    options.setdefault('objective','time')
+    options.setdefault('max_route_evaluations',25)
+    return optimize(points,_joint=dict(full=include_candidates,required=required_fraction,
+                                       limit=max_time_s),**options)
+
+
+def _compare_flights(flights, points, camera, boundary, terrain, surface, allowed,
+                     low, high, settings, objective, supplement, policy):
+    rows, routes, cache = [], {}, {}
+    methods = ('greedy','grid','k_medoids','cvt','edge_k_medoids','edge_cvt')
+    if 'count' in settings:
+        count = settings.pop('count')
+        if not low <= count <= high:
+            raise ValueError('Comparison count outside requested range')
+        low = high = count
+    for name, seed in flights.items():
+        if seed is None:
+            rows.extend(dict(flight=name,method=m,reason='No valid route within search budget')
+                        for m in methods)
+            continue
+        key = (tuple(seed['cams']),tuple(seed['waypoints']),seed['rounded_turns'])
+        if key not in cache:
+            route, report = supplement(seed)
+            route = dict(route, oblique_report=report)
+            poses = route.get('capture_poses',route['cams'])
+            if report:
+                route['analysis'] = _analyze(points,poses,camera,terrain,settings['ray_step'])
+            opts = dict(settings)
+            opts.setdefault('reference_height',route['altitude_m'])
+            chosen, cells = {}, None
+            for count in range(low,high+1):
+                data = compare_gcps(points,poses,camera=camera,terrain_at=terrain,
+                    surface_at=surface,boundary=boundary,allowed=allowed,count=count,
+                    _cells=cells,**opts)
+                if cells is None:
+                    cells = data['cells']
+                    shared = data
+                for m, entry in data['methods'].items():
+                    if m in chosen and chosen[m].get('qualified'):
+                        continue
+                    entry['count'] = count
+                    metrics = entry.get('metrics')
+                    if metrics:
+                        if metrics['coverage_fraction'] < 1:
+                            entry['reason'] = 'Control radius exceeded'
+                        elif metrics['target_fraction'] < policy['required']:
+                            entry['reason'] = 'Accuracy coverage below minimum'
+                        elif policy['limit'] and route['time_s'] > policy['limit']:
+                            entry['reason'] = 'Time limit exceeded'
+                        else:
+                            entry['qualified'] = True
+                    if m not in chosen or metrics or 'metrics' not in chosen[m]:
+                        chosen[m] = entry
+                if count>=data['eligible_count'] or all(e.get('qualified') for e in chosen.values()):
+                    break
+            data = dict(shared,methods=chosen)
+            data['settings'] = dict(data['settings'], count_range=[low,high])
+            data['settings'].pop('count',None)
+            # Strip temporary seed control values from the shared flight.
+            for field in ('gcps','gcp_indices','gcp_values','gcp_view_counts','mean_gdop',
+                          'max_gcp_distance','gcp_count'):
+                route.pop(field,None)
+            cache[key] = dict(route,comparison=data)
+        route = routes[name] = cache[key]
+        for m, entry in route['comparison']['methods'].items():
+            row = dict(flight=name,method=m,time_s=route['time_s'],distance_m=route['distance_m'],
+                       photos=len(route['cams']),count=entry['count'],metrics=entry.get('metrics'))
+            rows.append(row)
+            if not entry.get('qualified'):
+                row['reason'] = entry['reason']
+                continue
+            metrics = row['metrics']
+            errors = sorted((math.hypot(h,v) for h,v in zip(entry['maps']['horizontal_sigma_m'],
+                entry['maps']['vertical_sigma_m']) if h is not None),reverse=True)
+            n = max(1,math.ceil(len(errors)*.05))
+            metrics['tail_m'] = sum(errors[:n])/n
+            metrics['rms_m'] = math.sqrt(sum(v*v for v in errors)/len(errors))
+            cost = dict(time=route['time_s'],distance=route['distance_m'],
+                        height=route['altitude_m'],gcp_count=entry['count'],
+                        observability=-metrics['observable_coverage_fraction'])[objective]
+            quality = (-metrics['target_fraction'],-metrics['observable_coverage_fraction'])
+            row['score'] = ((cost,)+quality if policy['required'] else quality+(cost,)) + (
+                metrics['tail_m'],metrics['rms_m'],route['time_s'],entry['count'])
+    ranked = sorted((row for row in rows if 'score' in row),key=lambda r:r['score'])
+    for rank,row in enumerate(ranked,1):
+        row['rank'] = rank
+    for name, route in routes.items():
+        data = route['comparison']
+        order = [r['method'] for r in ranked if r['flight']==name]
+        data.update(ranking=order,winner=order[0] if order else None)
+        for m, entry in data['methods'].items():
+            entry['rank'] = order.index(m)+1 if m in order else None
+    matrix = dict(rows=rows,flights=routes)
+    if not ranked:
+        return None,matrix
+    winner = ranked[0]
+    name,m = winner['flight'],winner['method']
+    route = dict(routes[name])
+    data = route.pop('comparison')
+    entry = data['methods'][m]
+    ids = entry['indices']
+    gcps = [points[i] for i in ids]
+    values = [data['cells'][i]['weighted_gdop'] for i in ids]
+    mids = list(dict.fromkeys(tuple((x+y)/2 for x,y in zip(a,b)) for a,b in combinations(gcps,2)))
+    route.update(flight_method=name,gcp_method=m,metrics=entry['metrics'],gcps=gcps,
+        gcp_indices=ids,gcp_count=len(ids),gcp_values=values,mean_gdop=sum(values)/len(ids),
+        gcp_view_counts=[data['cells'][i]['visible_views'] for i in ids],
+        max_gcp_distance=entry['metrics']['max_gcp_distance_m'],gcp_pair_midpoints=mids,
+        midpoint_passage=[dict(point=p,nearest_path_sample_m=min(_distance(p,q) for q in route['path']))
+                          for p in mids],midpoints_considered=[],midpoints_retained_as_waypoints=[])
+    if policy['full']:
+        route['comparison'] = data
+    if not policy['full']:
+        route.pop('oblique_report',None)
+    return route,matrix
+
+
+def run_arcgis_tool():
+    """ArcGIS Pro script tool with the five parameters in README."""
+    import json
+    import math
+    from pathlib import Path
+    from statistics import median
+
+    import arcpy
+
+
+
+    def read_heights(raster):
+        rows = arcpy.RasterToNumPyArray(raster, nodata_to_value=-9999)[::-1]
+        if rows.ndim != 2:
+            raise ValueError("Use a single-band elevation raster")
+        return rows
+
+
+    def southwest_center(raster):
+        return (raster.extent.XMin + raster.meanCellWidth / 2,
+                raster.extent.YMin + raster.meanCellHeight / 2)
+
+
+    def height_callback(raster, data, map_origin, source):
+        rows, cols = data.shape
+        west, south = southwest_center(raster)
+        values = [float(z) if math.isfinite(z) and z != -9999 else None
+                  for z in data.flat]
+        return raster_surface(
+            values, cols, rows, (cols - 1) * raster.meanCellWidth,
+            (rows - 1) * raster.meanCellHeight,
+            origin=(west - map_origin[0], south - map_origin[1]), source=source,
+        )
+
+
+    dtm = arcpy.Raster(arcpy.GetParameterAsText(0))
+    dsm_path = arcpy.GetParameterAsText(1)
+    folder = Path(arcpy.GetParameterAsText(2))
+    oblique = bool(arcpy.GetParameter(3))
+    map_origin = southwest_center(dtm)
+    dtm_data = read_heights(dtm)
+    rows, cols = dtm_data.shape
+    dx, dy = dtm.meanCellWidth, dtm.meanCellHeight
+    step_x, step_y = max(1, math.ceil(3 / dx)), max(1, math.ceil(3 / dy))
+    sample_cols = sorted(set(range(0, cols, step_x)) | {cols - 1})
+    sample_rows = sorted(set(range(0, rows, step_y)) | {rows - 1})
+    terrain_at = height_callback(dtm, dtm_data, map_origin, dtm.name)
+    points = [(i * dx, j * dy, z) for j in sample_rows for i in sample_cols
+              if (z := terrain_at(i * dx, j * dy)) is not None]
+    surface_at = None
+    if dsm_path:
+        dsm = arcpy.Raster(dsm_path)
+        surface_at = height_callback(dsm, read_heights(dsm), map_origin, dsm.name)
+
+    result = optimize_arcgis(
+        points, width=(cols - 1) * dx, height=(rows - 1) * dy,
+        ground=median(p[2] for p in points), altitudes=range(35, 66, 5),
+        terrain_at=terrain_at, surface_at=surface_at,
+        gcp_count=(3, 12), max_gsd=.015, max_route_evaluations=25,
+        use_sample_bounds=True, comparison={}, oblique_pass=oblique,
+    )
+    crs_wkt = dtm.spatialReference.exportToString()
+    plan_path = folder / "gdop-plan.json"
+    with plan_path.open("w", encoding="utf-8") as stream:
+        json.dump({"origin_m": map_origin, "crs_wkt": crs_wkt, **result},
+                  stream, allow_nan=False)
+    arcpy.SetParameterAsText(4, str(plan_path))
+    if result["plan"] is None:
+        arcpy.AddWarning(f"No route met the supplied limits. See {plan_path} for diagnostics.")
+
+
+if __name__ == '__main__':
+    run_arcgis_tool()
