@@ -15,14 +15,49 @@ a weak-area strip chosen by squared GDOP reduction per second, and a
 hybrid that removes detours subject to coverage and peak GDOP checks.
 Each row retains one bounded finalist across requested altitudes. Strategies
 can coincide. Each flight tests greedy, grid, K-medoids, CVT and the two
-edge-anchored methods. A range uses the first qualifying count per method.
+edge-anchored methods. A range compares every requested count for each method, reusing camera
+geometry across counts and identical seeds. The best qualifying count for
+each method gets a bounded uncertainty refinement. One nearby replacement
+per control is tested, preserving spacing, eligibility, edge quota, radius
+and previously successful target cells. The method label identifies the seed.
+An accepted replacement records the prior indices in swap_from. The counts
+array gives the per-count results. Full cell maps are kept for the selected
+count of each pairing.
 Control radius, eligibility and spacing are mandatory. Set required_fraction
 in Python to impose a minimum accuracy fraction and prioritize cost among
 qualifiers. Otherwise maximize predicted target coverage and observable
 fraction first, then the requested objective (default time), worst 5% and
 RMS 3D uncertainty on observable cells. Optional max_time_s caps modeled
-time. All time estimates use distance / speed. Wind, acceleration, reserve
-energy and actual field accuracy still need independent checks.
+time. In the browser, Minimum ground samples at target sets required_fraction
+as a percentage. Pareto rows are feasible pairs for which no other pair
+is faster with equal or greater target coverage or more accurate at equal
+time. DSM surface views and weighted GDOP use sampled surface elevations.
+Surface observability and ground observability both use all survey samples
+as the denominator. Missing surface samples stay unknown. Only ground
+measurements contribute to the accuracy ranking.
+
+### Final route checks
+
+The sweep search samples nearby orientations and tries an interpolated
+heading when the local length fit has an interior minimum. After flight
+generation the planner tests shortcuts, fractional waypoint pulls and
+quadratic corner trims. It checks boundary, modeled clearance, regenerated
+photo geometry, and up to four qualifying trial routes per distinct seed
+against the control network. With a feasible baseline, a changed exposure
+layout must retain the leading network's eligible controls, observable cells
+and successful accuracy cells. The rescored leader must retain the target
+cells too. A separate pass shortcuts or rounds travel between fixed exposures.
+It retains the endpoints, validates the new segments and preserves the camera
+cycle. An inserted oblique strip locks the route. Review cleanup.before_m,
+cleanup.saved_m and cleanup.before_s against distance_m and time_s.
+
+Joint flight time estimates include rest-to-rest acceleration and braking
+at an assumed 2 m/s², curvature-based speed limits and stops at sharp bends.
+These are planning estimates. Check aircraft limits, obstacles, wind, takeoff,
+landing, battery reserve and actual accuracy independently. Use path and
+path_times_s for the timed route. When present, capture_distances_m overrides
+uniform spacing. Camera positions remain in cams. Speed and interval fields
+are nominal. Legacy optimize calls retain constant-speed timing.
 
 The visualizer lists all 36 rows including rejection reasons. Use the pair
 selector for computed maps and the full JSON download for all results.
@@ -343,7 +378,7 @@ Count search, maximum distance to control, spacing, midpoint routing, 2-opt and 
 
 The camera is nadir with fixed yaw independent of travel direction. Its ideal footprint enforces the requested overlap conservatively along curved travel. Photos are spaced along the route, and speed respects camera interval and translation-blur limits. The capture budget applies to the actual photo locations. Corner rounding controls geometric trimming and does not certify an aircraft turn radius. Elevation is constant for each candidate mission.
 
-Flight CSVs include both route samples and actual photo locations. `capture_photo=true` identifies photos, and elapsed times use route arc length and constant speed. GCP coordinates use EPSG:32618 and EGM96 heights for attached sites, or local metres for custom surveys. Targets are planning suggestions that require field surveying.
+Flight CSVs include both route samples and actual photo locations. `capture_photo=true` identifies photos, and joint elapsed times interpolate the turn-aware path schedule. GCP coordinates use EPSG:32618 and EGM96 heights for attached sites, or local metres for custom surveys. Targets are planning suggestions that require field surveying.
 
 Distance to control and GDOP are planning metrics. Validate mapping accuracy with independent checkpoints. The sampled terrain model does not include trees, buildings, wind, launch/landing, acceleration, or battery stops.
 

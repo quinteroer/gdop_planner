@@ -8,7 +8,7 @@ async function initialize() {
       importScripts(indexURL+'pyodide.js');
       const python=await loadPyodide({indexURL});
       for (const name of ['drone_optimizer.py','planner_request.py']) {
-        const response=await fetch(new URL(name+'?v=footprint-v2',self.location.href),{cache:'no-store'});
+        const response=await fetch(new URL(name+'?v=polish-v3',self.location.href),{cache:'no-store'});
         if (!response.ok) throw Error(`Could not load ${name} (${response.status}).`);
         python.FS.writeFile('/home/pyodide/'+name,await response.text());
       }
@@ -32,7 +32,8 @@ def report_progress(progress):
     global _last_progress
     now = time.monotonic()
     if now - _last_progress >= 0.2 or progress.get('stage') == 'feasible':
-        _search_trace.append(progress)
+        if progress.get('stage') != 'counts':
+            _search_trace.append(progress)
         if len(_search_trace) > 240:
             del _search_trace[0]
         postMessage(json.dumps({'type':'progress', **progress}))
