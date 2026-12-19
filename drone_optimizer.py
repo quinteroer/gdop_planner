@@ -1031,6 +1031,9 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
         settings['min_views'] = max(settings.get('min_views',6),min_views)
         settings.setdefault('ray_step',path_step)
         settings['oblique_max_gsd'] = max_gsd
+        if _joint['area'] is None:
+            steps = getattr(terrain,'sample_steps_m',None)
+            _joint['area'] = math.prod(steps) if steps else width*height/len(terrain_points)
         def polish(route, anchored=False):
             nonlocal elevation
             elevation = route['elevation_m']
@@ -1107,7 +1110,7 @@ def optimize(points, *, width, height, ground=None, altitudes=(35.0,),
     return {'plan':best, **({'matrix':matrix} if joint and _joint['full'] else {}),'points':points,'diagnostics':{'evaluated_routes':evaluated,'rejections':dict(failures),
             'optimality':('Bounded 6 x 6 search' if joint else 'Best scored finalist found by bounded flight geometry search' if quality_search
                           else 'Shortest accepted candidate found by bounded geometric search'),
-            'objective':objective,
+            'objective':_joint['mode'] if joint else objective,
             **({'oblique_pass':oblique_report} if oblique_report is not None else {}),
             **({'flight_geometry':quality_report} if quality_report is not None else {}),
             'evaluation_budget_per_altitude':max_route_evaluations,
@@ -1689,6 +1692,9 @@ def _network_evaluation(points, cells, selected, descriptors, max_distance,
         position = math.ceil(.95*len(values))-1
         return ordered[position] if position < len(ordered) else None
     metrics = {
+        'quality_sum': sum(1/(1+(h/horizontal_target)**2+(v/vertical_target)**2)
+            for h,v,covered in zip(maps['horizontal_sigma_m'],maps['vertical_sigma_m'],
+                                   maps['control_covered']) if covered and h is not None),
         'coverage_fraction': sum(maps['control_covered'])/len(points),
         'target_fraction': sum(maps['within_targets'])/len(points),
         'observable_coverage_fraction':sum(visible and cell['observable'] for visible,cell in
@@ -2020,20 +2026,65 @@ def optimize_arcgis(points, **options):
     return optimize_joint(points, include_candidates=False, **options)
 
 
+def _efficiency(metrics, count, seconds, policy):
+    minutes = seconds/60
+    mission = minutes + count*policy['setup'] + policy['walk']
+    area = metrics['quality_sum']*policy['area']
+    metrics.update(quality_area_m2=area, mission_minutes=mission,
+                   flight_efficiency=area/minutes, mission_efficiency=area/mission)
+
+
+def _value_score(metrics, count, seconds, mode, floor=0.):
+    """Smaller tuples win. The relative floor is shared across all counts."""
+    area = metrics['quality_area_m2']
+    primary = {
+        'balanced': (metrics['target_fraction']+1e-12 < floor, -metrics['flight_efficiency']),
+        'accuracy': (-area,),
+        'time': (seconds,),
+        'flight_efficiency': (-metrics['flight_efficiency'],),
+        'mission_efficiency': (-metrics['mission_efficiency'],),
+    }[mode]
+    return primary+(-metrics['target_fraction'],-area,metrics['tail_m'],seconds,count)
+
+
+def _frontier(rows):
+    """Compare unique time/quality points, including ties at identical coordinates."""
+    peak = -1.
+    previous = None
+    for seconds,group in groupby(sorted(rows,key=lambda r:r['time_s']),key=lambda r:r['time_s']):
+        same = list(group)
+        best = max(r['metrics']['quality_area_m2'] for r in same)
+        for row in same:
+            row['quality_pareto'] = best>peak and row['metrics']['quality_area_m2']==best
+            if row['quality_pareto'] and previous is not None:
+                row['marginal_m2_min'] = (best-peak)*60/(seconds-previous)
+        if best>peak:
+            peak,previous = best,seconds
+
+
 def optimize_joint(points, *, include_candidates=True, required_fraction=0.,
-                   max_time_s=None, **options):
+                   max_time_s=None, setup_minutes=2., walking_minutes=0.,
+                   retention=.99, sample_area_m2=None, **options):
     """Search six flight families and six networks per flight.
 
     required_fraction is the minimum fraction of all cells satisfying both
-    uncertainty targets and the control radius. Zero ranks by achieved quality.
+    uncertainty targets and the control radius. Zero imposes no absolute floor.
     """
     if not 0 <= required_fraction <= 1 or (max_time_s is not None and
             (not math.isfinite(max_time_s) or max_time_s <= 0)):
         raise ValueError('Invalid required fraction or flight time limit')
-    options.setdefault('objective','time')
+    if (not 0<=retention<=1 or any(not math.isfinite(t) or t<0 for t in
+            (setup_minutes,walking_minutes)) or (sample_area_m2 is not None and
+            (not math.isfinite(sample_area_m2) or sample_area_m2<=0))):
+        raise ValueError('Invalid retention, field time or sample area')
+    mode = options.setdefault('objective','balanced')
+    if mode in ('balanced','accuracy','flight_efficiency','mission_efficiency'):
+        options['objective'] = 'time'  # inexpensive geometric seed search
+
     options.setdefault('max_route_evaluations',25)
     return optimize(points,_joint=dict(full=include_candidates,required=required_fraction,
-                                       limit=max_time_s),**options)
+                                       limit=max_time_s,mode=mode,retention=retention,
+                                       setup=setup_minutes,walk=walking_minutes,area=sample_area_m2),**options)
 
 
 def _capture_shortcuts(route, valid, step, interval, radius=0.):
@@ -2246,6 +2297,7 @@ def _compare_flights(flights, points, camera, boundary, terrain, surface, allowe
 
             def score_for(current,entry):
                 quality = _quality(entry['metrics'],entry['maps'])
+                _efficiency(entry['metrics'],entry['count'],current['time_s'],policy)
                 cost = dict(time=current['time_s'],distance=current['distance_m'],
                     height=current['altitude_m'],gcp_count=entry['count'],observability=quality[1])[objective]
                 return ((cost,)+quality if policy['required'] else
@@ -2331,7 +2383,8 @@ def _compare_flights(flights, points, camera, boundary, terrain, surface, allowe
                 if not entry.get('qualified'):
                     continue
                 improved = compare(route,entry['count'],data['cells'],{m:entry['indices']},True)['methods'][m]
-                if 'swap_from' in improved:
+                if ('swap_from' in improved and
+                        improved['metrics']['quality_sum']>=entry['metrics']['quality_sum']):
                     entry.update(improved)
                     entry['score'] = score_for(route,entry)
                     entry['counts'][entry['count']-low].update(indices=entry['indices'],metrics=entry['metrics'])
@@ -2342,7 +2395,40 @@ def _compare_flights(flights, points, camera, boundary, terrain, surface, allowe
                           'max_gcp_distance','gcp_count'):
                 route.pop(field,None)
             cache[key] = dict(route,comparison=data)
-        route = routes[name] = cache[key]
+        routes[name] = cache[key]
+
+    # Count summaries share geometry. Only rebuild maps if the global objective
+    # selects a different count than the coverage-first route validation pass.
+    mode = policy['mode']
+    peak = max((e['metrics']['target_fraction'] for r in cache.values()
+                for method in r['comparison']['methods'].values()
+                for e in method['counts'] if not e.get('reason')),default=0.)
+    floor = peak*policy['retention'] if mode=='balanced' else 0.
+    for route in cache.values():
+        data = route['comparison']
+        data['settings'].update(objective=mode,setup_minutes=policy['setup'],
+            walking_minutes=policy['walk'],sample_area_m2=policy['area'],coverage_floor=floor)
+        if mode not in ('balanced','accuracy','time','flight_efficiency','mission_efficiency'):
+            continue
+        for m,entry in data['methods'].items():
+            options = [e for e in entry['counts'] if not e.get('reason')]
+            if not options:
+                continue
+            def value(e):
+                return _value_score(e['metrics'],e['count'],route['time_s'],mode,floor)
+            selected = min(options,key=value)
+            if selected['count']!=entry['count']:
+                opts = dict(settings)
+                opts.setdefault('reference_height',route['altitude_m'])
+                remap = compare_gcps(points,route.get('capture_poses',route['cams']),
+                    camera=camera,terrain_at=terrain,surface_at=surface,boundary=boundary,
+                    allowed=allowed,count=selected['count'],_cells=data['cells'],
+                    _fixed={m:selected['indices']},**opts)['methods'][m]
+                entry.pop('swap_from',None)
+                entry.update(remap)
+                entry.update(selected)
+            entry['score'] = value(selected)
+    for name,route in routes.items():
         for m, entry in route['comparison']['methods'].items():
             row = dict(flight=name,method=m,time_s=route['time_s'],distance_m=route['distance_m'],
                        photos=len(route['cams']),count=entry['count'],metrics=entry.get('metrics'))
@@ -2354,16 +2440,19 @@ def _compare_flights(flights, points, camera, boundary, terrain, surface, allowe
     ranked = sorted((row for row in rows if 'score' in row),key=lambda r:r['score'])
     for rank,row in enumerate(ranked,1):
         row['rank'] = rank
+        row['retained'] = row['metrics']['target_fraction']+1e-12 >= floor
         t,q = row['time_s'],row['metrics']['target_fraction']
         row['pareto'] = not any(r['time_s']<=t and r['metrics']['target_fraction']>=q and
             (r['time_s']<t or r['metrics']['target_fraction']>q) for r in ranked)
+    _frontier(ranked)
     for name, route in routes.items():
         data = route['comparison']
         order = [r['method'] for r in ranked if r['flight']==name]
         data.update(ranking=order,winner=order[0] if order else None)
         for m, entry in data['methods'].items():
             entry['rank'] = order.index(m)+1 if m in order else None
-    matrix = dict(rows=rows,flights=routes,unique_flights=len(cache),required_fraction=policy['required'])
+    matrix = dict(rows=rows,flights=routes,objective=mode,coverage_floor=floor,
+                  peak_target_fraction=peak,unique_flights=len(cache),required_fraction=policy['required'])
     if not ranked:
         return None,matrix
     winner = ranked[0]
@@ -2375,7 +2464,9 @@ def _compare_flights(flights, points, camera, boundary, terrain, surface, allowe
     gcps = [points[i] for i in ids]
     values = [data['cells'][i]['weighted_gdop'] for i in ids]
     mids = list(dict.fromkeys(tuple((x+y)/2 for x,y in zip(a,b)) for a,b in combinations(gcps,2)))
-    route.update(flight_method=name,gcp_method=m,metrics=entry['metrics'],gcps=gcps,
+    route.update(efficiency_settings=dict(objective=mode,coverage_floor=floor,
+        peak_target_fraction=peak,setup_minutes=policy['setup'],walking_minutes=policy['walk'],
+        sample_area_m2=policy['area']),flight_method=name,gcp_method=m,metrics=entry['metrics'],gcps=gcps,
         gcp_indices=ids,gcp_count=len(ids),gcp_values=values,mean_gdop=sum(values)/len(ids),
         gcp_view_counts=[data['cells'][i]['visible_views'] for i in ids],
         max_gcp_distance=entry['metrics']['max_gcp_distance_m'],gcp_pair_midpoints=mids,
@@ -2450,6 +2541,7 @@ def run_arcgis_tool():
         ground=median(p[2] for p in points), altitudes=range(35, 66, 5),
         terrain_at=terrain_at, surface_at=surface_at,
         gcp_count=(3, 12), max_gsd=.015, max_route_evaluations=25,
+        sample_area_m2=dx*step_x*dy*step_y,
         use_sample_bounds=True, comparison={}, oblique_pass=oblique,
     )
     crs_wkt = dtm.spatialReference.exportToString()

@@ -108,3 +108,46 @@ class JointTest(unittest.TestCase):
             lambda cams:[dict(gdop=1,views=len(cams))]))
         self.assertTrue(any(c['rounded_turns'] for c in candidates))
         self.assertFalse(list(_polish_trials(seed,lambda a,b:True,2,1,lambda cams:None)))
+
+    def test_efficiency_modes_and_maps(self):
+        for mode in ('balanced','time','accuracy','flight_efficiency','mission_efficiency'):
+            with self.subTest(mode=mode):
+                result = optimize_joint(POINTS,width=60,height=40,gcp_count=(3,6),
+                    max_gcp_distance=35,objective=mode,setup_minutes=3,walking_minutes=4)
+                plan = result['plan']
+                self.assertIsNotNone(plan)
+                metrics = plan['metrics']
+                entry = plan['comparison']['methods'][plan['gcp_method']]
+                expected = sum(100/(1+(h/.05)**2+(v/.1)**2) for h,v in zip(
+                    entry['maps']['horizontal_sigma_m'],entry['maps']['vertical_sigma_m'])
+                    if h is not None)
+                self.assertAlmostEqual(metrics['quality_area_m2'],expected)
+                self.assertAlmostEqual(metrics['flight_efficiency'],expected*60/plan['time_s'])
+                self.assertAlmostEqual(metrics['mission_efficiency'],
+                    expected/(plan['time_s']/60+plan['gcp_count']*3+4))
+                choices = [(e['metrics'],f['time_s']) for f in result['matrix']['flights'].values()
+                           for method in f['comparison']['methods'].values()
+                           for e in method['counts'] if not e.get('reason')]
+                if mode=='time':
+                    self.assertEqual(plan['time_s'],min(t for _,t in choices))
+                else:
+                    if mode=='balanced':
+                        floor = .99*max(m['target_fraction'] for m,_ in choices)
+                        self.assertGreaterEqual(metrics['target_fraction'],floor)
+                        choices = [(m,t) for m,t in choices if m['target_fraction']>=floor]
+                    key = dict(balanced='flight_efficiency',accuracy='quality_area_m2').get(mode,mode)
+                    self.assertEqual(metrics[key],max(m[key] for m,_ in choices))
+
+    def test_quality_frontier(self):
+        from drone_optimizer import _frontier
+        rows = [dict(time_s=t,metrics=dict(quality_area_m2=a))
+                for t,a in [(60,100),(60,90),(90,100),(120,140),(120,140)]]
+        _frontier(rows)
+        self.assertEqual([r['quality_pareto'] for r in rows],[True,False,False,True,True])
+        self.assertEqual(rows[-1]['marginal_m2_min'],40)
+
+    def test_invalid_efficiency_assumptions(self):
+        for opts in (dict(setup_minutes=-1),dict(walking_minutes=float('nan')),
+                     dict(retention=1.01),dict(sample_area_m2=0)):
+            with self.assertRaises(ValueError):
+                optimize_joint(POINTS,**OPTIONS,**opts)

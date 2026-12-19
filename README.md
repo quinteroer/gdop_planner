@@ -16,22 +16,54 @@ hybrid that removes detours subject to coverage and peak GDOP checks.
 Each row retains one bounded finalist across requested altitudes. Strategies
 can coincide. Each flight tests greedy, grid, K-medoids, CVT and the two
 edge-anchored methods. A range compares every requested count for each method, reusing camera
-geometry across counts and identical seeds. The best qualifying count for
+geometry across counts and identical seeds. The coverage-first count for
 each method gets a bounded uncertainty refinement. One nearby replacement
 per control is tested, preserving spacing, eligibility, edge quota, radius
 and previously successful target cells. The method label identifies the seed.
 An accepted replacement records the prior indices in swap_from. The counts
 array gives the per-count results. Full cell maps are kept for the selected
 count of each pairing.
-Control radius, eligibility and spacing are mandatory. Set required_fraction
-in Python to impose a minimum accuracy fraction and prioritize cost among
-qualifiers. Otherwise maximize predicted target coverage and observable
-fraction first, then the requested objective (default time), worst 5% and
-RMS 3D uncertainty on observable cells. Optional max_time_s caps modeled
-time. In the browser, Minimum ground samples at target sets required_fraction
-as a percentage. Pareto rows are feasible pairs for which no other pair
-is faster with equal or greater target coverage or more accurate at equal
-time. DSM surface views and weighted GDOP use sampled surface elevations.
+Control radius, eligibility and spacing are mandatory. Optional max_time_s
+caps flight time. The absolute minimum coverage setting (required_fraction
+in Python) applies before any ranking.
+
+### Efficiency objectives
+
+The browser, optimize_joint and optimize_arcgis default to balanced. The
+legacy optimize function retains its original objectives. The joint search
+scores each count after validating flight geometry. It reuses cell geometry
+when a different count needs a full map.
+
+| objective | Ranking among feasible choices |
+| --- | --- |
+| balanced | Maximize weighted area per flight minute while retaining at least 99% of the highest qualifying target fraction across all counts and flights |
+| accuracy | Maximize total quality-weighted ground area |
+| time | Minimize turn-aware flight time |
+| flight_efficiency | Maximize weighted area per flight minute without a relative coverage floor |
+| mission_efficiency | Maximize weighted area per minute including setup and walking |
+
+For each observable, control-covered cell, the contribution is
+`sample_area_m2 / (1 + (horizontal_sigma / horizontal_target)^2 + (vertical_sigma / vertical_target)^2)`.
+Other cells contribute zero. The sum is a planning proxy for measurement
+quality. It is neither a measured accuracy nor a physical footprint.
+Equal weights use the nominal survey grid spacing, including the ArcGIS
+sampling stride. For irregular samples, supply sample_area_m2 explicitly.
+Without a grid or an override, the estimate uses site rectangle area
+divided by the original sample count.
+
+Set retention (default 0.99), setup_minutes (default 2 per GCP) and
+walking_minutes (default 0 for the entire site) as keyword arguments.
+These assumptions are editable in Advanced settings. Walking time is a
+fixed estimate, with no pathfinding. For instance, a best target fraction
+of 34.57% yields a balanced floor of about 34.22%. Lower-coverage choices
+remain inspectable below retained rows. Setting retention to zero removes
+the relative floor. The per-count table reports both rates.
+
+The chart connects nondominated flight-time and quality-area points
+(quality_pareto). Marginal gain compares consecutive distinct frontier
+points in weighted square meters per additional flight minute. The original
+coverage-versus-time frontier (pareto) is reported separately.
+DSM surface views and weighted GDOP use sampled surface elevations.
 Surface observability and ground observability both use all survey samples
 as the denominator. Missing surface samples stay unknown. Only ground
 measurements contribute to the accuracy ranking.
@@ -91,7 +123,7 @@ Drag to orbit, scroll to zoom, and Shift-drag or right-drag to pan. Touch suppor
 
 Use **2D map** for boundary and exclusion editing. Choosing a drawing tool automatically switches to the top-down view. Returning to 3D retains accepted boundaries, exclusions, and optimization results. Ground targets and the airborne route share the same projected coordinate system. Labels and route lines overlay the mesh for visibility. Mesh display is separate from the existing DTM-based optimization.
 
-Advanced settings control height range, clearance, minimum photo overlaps, shutter speed, speed, photo budget, corner rounding, and route checks per height. Increasing the search budget allows more refinement. The default objective is shortest distance. Fewest GCPs, flight time, and lowest height are also available. Changing requirements invalidates downloads until a new plan passes.
+Advanced settings control height range, clearance, minimum photo overlaps, shutter speed, speed, photo budget, corner rounding, and route checks per height. Increasing the search budget allows more refinement. The default objective is balanced efficiency. Additional ranking modes are available under Optimize for. Changing requirements invalidates downloads until a new plan passes.
 
 An imaging polygon limits the surveyed samples and GCP candidates. It is not a flight fence. GCP exclusion circles affect target placement. Terrain line-of-sight checks reject hidden views, unknown terrain, and insufficient clearance along the sampled route. Unknown terrain can therefore make an otherwise plausible plan fail.
 

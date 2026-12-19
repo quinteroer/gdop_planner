@@ -28,6 +28,43 @@
     return Object.entries(result.diagnostics.rejections).sort((a,b)=>b[1]-a[1])
       .map(([key,count])=>count+' × '+(labels[key]||key)).join(' · ');
   }
+  function plotEfficiency(rows){
+    const svg=$('efficiencyPlot'),valid=rows.filter(r=>r.rank);
+    svg.replaceChildren();
+    svg.toggleAttribute('hidden',!valid.length);
+    if(!valid.length)return;
+    const times=valid.map(r=>r.time_s/60),areas=valid.map(r=>r.metrics.quality_area_m2);
+    const xmin=Math.floor(Math.min(...times)),xmax=Math.max(xmin+1,Math.ceil(Math.max(...times)));
+    const ymin=Math.floor(Math.min(...areas)),ymax=Math.max(ymin+1,Math.ceil(Math.max(...areas)));
+    const x=r=>58+282*(r.time_s/60-xmin)/(xmax-xmin);
+    const y=r=>178-145*(r.metrics.quality_area_m2-ymin)/(ymax-ymin);
+    function add(tag,attrs,label,parent=svg){
+      const node=document.createElementNS(svg.namespaceURI,tag);
+      for(const [key,value] of Object.entries(attrs))node.setAttribute(key,value);
+      if(label!=null)node.textContent=label;
+      parent.append(node);return node;
+    }
+    add('text',{x:5,y:15},'Quality-weighted area (m²)');
+    for(let i=0;i<=4;i++){
+      const h=178-i*145/4;
+      add('line',{x1:58,x2:340,y1:h,y2:h,stroke:'#d6e1ea'});
+      add('text',{x:49,y:h+4,'text-anchor':'end'},Number((ymin+(ymax-ymin)*i/4).toPrecision(4)));
+      add('text',{x:58+i*282/4,y:202,'text-anchor':'middle'},+(xmin+(xmax-xmin)*i/4).toFixed(2));
+    }
+    add('text',{x:199,y:223,'text-anchor':'middle'},'Flight time (min)');
+    const front=valid.filter(r=>r.quality_pareto).sort((a,b)=>a.time_s-b.time_s);
+    add('polyline',{points:front.map(r=>x(r)+','+y(r)).join(' '),fill:'none',stroke:'#07816e','stroke-width':2});
+    for(const r of valid.slice().reverse()){
+      const label='#'+r.rank+' '+pairName(r)+' · '+r.count+' GCPs · '+r.metrics.flight_efficiency.toFixed(1)+' m²/min';
+      const circle=add('circle',{cx:x(r),cy:y(r),r:2+Math.sqrt(r.count)*1.5,
+        'data-pair':r.flight+'/'+r.method,fill:r.quality_pareto?'#07816e':'#2366c6',
+        'fill-opacity':.55,stroke:'white',role:'button',tabindex:0,'aria-label':label});
+      add('title',{},label,circle);
+      const select=()=>{$('jointSelect').value=circle.dataset.pair;inspectPair();};
+      circle.addEventListener('click',select);
+      circle.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();select();}});
+    }
+  }
   function showMatrix(result,state){
     joint={result,state};
     const rows=result.matrix.rows.slice().sort((a,b)=>(a.rank??99)-(b.rank??99));
@@ -36,6 +73,11 @@
       'Best pair · '+pairName(rows[0])+' · '+rows.filter(r=>r.rank).length+' feasible.':
       'No qualifying pair. Expand the table to inspect rejection reasons.';
     if(result.matrix.unique_flights)$('jointWinner').textContent+=' '+result.matrix.unique_flights+' distinct flight paths.';
+    plotEfficiency(rows);
+    $('efficiencySummary').textContent='';
+    if(result.matrix.objective==='balanced'&&rows[0].rank){
+      $('jointWinner').textContent+=' Balanced minimum '+(100*result.matrix.coverage_floor).toFixed(2)+'% of all samples.';
+    }
     const frontier=rows.filter(r=>r.pareto).sort((a,b)=>a.time_s-b.time_s);
     if(frontier.length){
       const options=[...new Set(frontier.map(r=>(r.time_s/60).toFixed(2)+' min at '+(100*r.metrics.target_fraction).toFixed(2)+'%'))];
@@ -52,7 +94,8 @@
       for(const v of [r.rank??'—',flightNames[r.flight],methodNames[r.method],r.count??"—",
         r.time_s?(r.time_s/60).toFixed(2):'—',r.photos??'—',
         m?(100*m.target_fraction).toFixed(1)+'%':'—',m?(100*m.coverage_fraction).toFixed(1)+'%':'—',
-        m?.tail_m!=null?(100*m.tail_m).toFixed(2):'—',r.reason||(r.pareto?'Pareto frontier':'Feasible')]){
+        m?m.flight_efficiency.toFixed(2):'—',m?m.mission_efficiency.toFixed(2):'—',
+        m?.tail_m!=null?(100*m.tail_m).toFixed(2):'—',r.reason||(!r.retained?'Below balanced floor':r.quality_pareto?'Quality frontier':'Feasible')]){
         const td=document.createElement('td');td.textContent=v;tr.append(td);
       }
       return tr;
@@ -157,6 +200,8 @@
       const request={jointSearch:true,state,limits,points,ground:ground(),exclusions,
         gcpMode:$('gcpMode').value,minGcps:number('minGcps'),
         maxGcpDistance:$('gcpMode').value==='optimize'&&$('maxGcpDistance').value.trim()?number('maxGcpDistance'):null,
+        setupMinutes:number('setupMinutes'),walkingMinutes:number('walkingMinutes'),
+        retentionPercent:number('retentionPercent'),sampleArea:state.width*state.height/((site?.gridSize||26)-1)**2,
         requiredPercent:number('requiredPercent'),turnRadius:number('turnRadius'),searchBudget:number('searchBudget'),
         obliquePass:$('obliquePass').checked,
         comparison:{refine:$('comparisonRefine').checked,monte_carlo:$('comparisonMonteCarlo').checked,
@@ -271,11 +316,19 @@
       $('jointSelect').value=plan.flight+'/'+$('comparisonMethod').value;
       $('jointActive').textContent=entry.reason?'Rejected · '+entry.reason:'Showing '+flightNames[plan.flight]+' · '+entry.count+' GCPs';
       if(entry.swap_from)$('jointActive').textContent+=' · Refined by one GCP swap';
+      const metric=entry.metrics;
+      const active=joint.result.matrix.rows.find(r=>r.flight===plan.flight&&r.method===$('comparisonMethod').value);
+      $('efficiencySummary').textContent=metric.quality_area_m2.toFixed(1)+' weighted m² · '+metric.flight_efficiency.toFixed(1)+
+        ' m²/flight min · '+metric.mission_efficiency.toFixed(1)+' m²/mission min · '+metric.mission_minutes.toFixed(2)+' min including field time.'+
+        (active?.marginal_m2_min!=null?' Gain over the previous faster frontier point is '+active.marginal_m2_min.toFixed(1)+' weighted m² per extra flight minute.':'')+
+        (active?.retained===false?' Below the balanced coverage minimum.':'');
+      for(const dot of $('efficiencyPlot').querySelectorAll('circle'))dot.classList.toggle('selected',dot.dataset.pair===$('jointSelect').value);
       const surface=plan.comparison.surface_observable_fraction;
       if(surface!=null)$('jointActive').textContent+=' · Observable ground '+(100*plan.comparison.observable_fraction).toFixed(1)+'% · Observable DSM surface '+(100*surface).toFixed(1)+'% of all samples. Only ground counts toward accuracy.';
       $('countRows').replaceChildren(...(entry.counts||[]).map(e=>{
         const row=document.createElement('tr');
         for(const value of [e.count,e.metrics?(100*e.metrics.target_fraction).toFixed(2)+'%':'—',
+          e.metrics?e.metrics.flight_efficiency.toFixed(2):'—',e.metrics?e.metrics.mission_efficiency.toFixed(2):'—',
           e.metrics?(100*e.metrics.tail_m).toFixed(2):'—',e.reason||(e.count===entry.count?'Selected':'Feasible')]){
           const td=document.createElement('td');td.textContent=value;row.append(td);
         }
