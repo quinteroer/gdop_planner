@@ -1,6 +1,6 @@
 """Map the visualizer's JSON settings onto the callable Python optimizer."""
 import math
-from drone_optimizer import optimize, raster_surface
+from drone_optimizer import optimize, optimize_joint, raster_surface
 
 
 def plan_request(payload, on_progress=None):
@@ -47,9 +47,10 @@ def plan_request(payload, on_progress=None):
     comparison=payload.get('comparison')
     if comparison is not None:
         comparison={**comparison,'terrain_at':terrain_at}
-        comparison.setdefault('max_distance',payload.get('maxGcpDistance') or
+        comparison.setdefault('max_distance',max_distance or
                               math.hypot(state['width'],state['height'])/3)
-    return optimize(points,width=state['width'],height=state['height'],
+    search = optimize_joint if payload.get("jointSearch") else optimize
+    return search(points,width=state['width'],height=state['height'],
         ground=payload['ground'],altitudes=altitudes,gcp_count=counts,
         max_gcp_distance=max_distance,min_gcp_spacing=state['minSpacing'],
         camera=camera,forward_overlap=limits['minForward']/100,

@@ -14,6 +14,45 @@
   let site=null,image=null,plan=null,boundary=null,exclusions=[],draft=[],transform=null,running=false,searchReport=null;
   const methodNames={legacy:'Flight-search baseline',greedy:'Legacy greedy',grid:'Regular grid',
     k_medoids:'K-medoids',cvt:'Constrained CVT',edge_k_medoids:'Edge K-medoids',edge_cvt:'Edge CVT'};
+  let joint=null;
+  const flightNames={lawnmower:'Lawnmower',sweep:'Axis sweep',terrain:'Terrain spacing',
+    cross:'Cross-grid',information:'Information strip',hybrid:'Hybrid'};
+  const pairName=r=>flightNames[r.flight]+' / '+methodNames[r.method];
+  function showMatrix(result,state){
+    joint={result,state};
+    const rows=result.matrix.rows.slice().sort((a,b)=>(a.rank??99)-(b.rank??99));
+    $('jointPanel').hidden=false;
+    $('jointWinner').textContent=rows[0].rank?
+      'Best pair · '+pairName(rows[0])+' · '+rows.filter(r=>r.rank).length+' feasible.':
+      'No qualifying pair. Expand the table to inspect rejection reasons.';
+    $('jointSelect').replaceChildren(...rows.filter(r=>r.metrics).map(r=>
+      new Option((r.rank?'#'+r.rank:'Rejected')+' · '+pairName(r),r.flight+'/'+r.method)));
+    $('jointSelect').disabled=!rows.some(r=>r.metrics);
+    $('jointActive').textContent='';
+    $('jointRows').replaceChildren(...rows.map(r=>{
+      const tr=document.createElement('tr'),m=r.metrics;
+      for(const v of [r.rank??'—',flightNames[r.flight],methodNames[r.method],
+        r.time_s?(r.time_s/60).toFixed(2):'—',r.photos??'—',
+        m?(100*m.target_fraction).toFixed(1)+'%':'—',m?(100*m.coverage_fraction).toFixed(1)+'%':'—',
+        m?.tail_m!=null?(100*m.tail_m).toFixed(2):'—',r.reason||'Feasible']){
+        const td=document.createElement('td');td.textContent=v;tr.append(td);
+      }
+      return tr;
+    }));
+  }
+  function inspectPair(){
+    const [flight,method]=$('jointSelect').value.split('/');
+    const {result,state}=joint,route=result.matrix.flights[flight];
+    const ids=route.comparison.methods[method].indices;
+    const p={...route,gcp_indices:ids,gcps:ids.map(i=>result.points[i]),gcp_count:ids.length};
+    searchReport={...result.diagnostics,oblique_pass:p.oblique_report};
+    plan=PythonPlanner.adapt({...result,plan:p,diagnostics:searchReport},state);
+    plan.flight=flight;
+    renderComparison(method);
+  }
+  $('jointSelect').addEventListener('change',inspectPair);
+  $('jointSave').addEventListener('click',()=>download(JSON.stringify({coordinates:coordinates(),
+    points:joint.result.points,...joint.result.matrix}),'survey-36.json','application/json'));
   const coordinates=()=>({origin_m:[site?.west??0,site?.south??0],crs:site?.crs??'local',
     vertical_datum:site?.verticalDatum??'local'});
   const number=id=>$(id).value.trim()===''?NaN:Number($(id).value);
@@ -60,7 +99,7 @@
   function badge(text,kind=''){$('planBadge').textContent=text;$('planBadge').className='plan-badge '+kind;}
   function invalidate(message='Requirements changed. Find a new plan.'){
     searchPlayback.reset();
-    plan=null;searchReport=null;badge('Not optimized');setStatus(message);renderResults();draw();
+    joint=null;$('jointPanel').hidden=true;plan=null;searchReport=null;badge('Not optimized');setStatus(message);renderResults();draw();
   }
   function selectSite(){
     site=sites.find(s=>s.id===$('surveySelect').value)||null;boundary=null;exclusions=[];draft=[];image=null;
@@ -97,7 +136,7 @@
     try{
       const {state,limits}=readSettings(),points=surfacePoints();
       if(!points.length)throw Error('No usable terrain falls inside this boundary. Reset the boundary or choose a larger area.');
-      const request={state,limits,points,ground:ground(),exclusions,
+      const request={jointSearch:true,state,limits,points,ground:ground(),exclusions,
         gcpMode:$('gcpMode').value,minGcps:number('minGcps'),
         maxGcpDistance:$('gcpMode').value==='optimize'&&$('maxGcpDistance').value.trim()?number('maxGcpDistance'):null,
         turnRadius:number('turnRadius'),searchBudget:number('searchBudget'),
@@ -116,20 +155,19 @@
       });
       if(!searchPlayback.frames.length)for(const frame of result.search_trace||[])searchPlayback.add(frame);
       if(!searchPlayback.frames.length)$('searchMath').textContent='No search snapshots received. Reload this page with Ctrl+Shift+R, then run Find best plan again. If this persists, check the search status for failed constraints.';
-      if(!result.plan){
-        badge(plan?'Previous plan retained':'No plan found');
-        setStatus(`No plan met all requirements in this search.${plan?' Your previous plan is retained.':''} Try a larger pixel size, a wider height range, or smaller GCP spacing. Open-ground and visibility limits can also reduce available targets.${$('terrainSight').checked?' Terrain visibility also rejects paths through missing terrain data.':''}`,true);
+      showMatrix(result,state);
+      plan=null;
+      if(result.plan){
+        inspectPair();badge('Plan ready','ready');
+        setStatus('Best feasible pair selected. Inspect all 36 results below.');
       }else{
-        plan=PythonPlanner.adapt(result,state);searchReport=result.diagnostics;badge('Plan ready','ready');
-        plan.legacyGcps=plan.gcps;plan.legacyMidpoints=plan.midpoints;
-        renderComparison();
-        setStatus(`Plan found. Coverage checked; ${plan.gcps.points.length} GCPs placed.`);
+        badge('No qualifying pair');setStatus('No pair met the limits. See the comparison table.',true);
       }
       renderResults();draw();
     }catch(error){setStatus(error.message,true);badge(plan?'Previous plan retained':'Check settings');}
     finally{
       running=false;controls.forEach((c,i)=>c.disabled=disabled[i]);progress.hidden=true;$('cancelSearch').hidden=true;
-      $('optimizeMission').firstElementChild.textContent='Find best plan';$('exportFlight').disabled=!plan;$('exportGcps').disabled=!plan;
+      $('optimizeMission').firstElementChild.textContent='Find best plan';$('exportFlight').disabled=!plan||!!plan.rejected;$('exportGcps').disabled=!plan||!!plan.rejected;
     }
   }
   function renderResults(){
@@ -141,6 +179,7 @@
       $('resultPhotoDetail').textContent='Planned capture positions';$('resultGcpDetail').textContent='Selected by GDOP';
       $('planSummary').textContent='Set your requirements and select Find best plan to compare routes.';$('gcpRows').replaceChildren();$('planMetrics').replaceChildren();return;
     }
+    if(plan.rejected)$('exportFlight').disabled=$('exportGcps').disabled=true;
     const r=plan.route,s=plan.state,g=plan.gcps;
     $('resultTime').innerHTML=`${(r.time/60).toFixed(1)} <em>min</em>`;$('resultPhotos').textContent=r.photos.toLocaleString();
     $('resultHeight').innerHTML=`${s.altitude.toFixed(0)} <em>m</em>`;$('resultGcps').textContent=g.points.length;
@@ -152,10 +191,10 @@
     $('coordinateInfo').textContent=site?`${site.crs} · ${site.verticalDatum} heights. Suggested locations; survey these coordinates in the field.`:'Local coordinates in metres from the southwest corner. Suggested locations, not surveyed control.';
     $('gcpRows').replaceChildren(...g.points.map((p,i)=>{const tr=document.createElement('tr');[i+1,p[0]+(site?.west||0),p[1]+(site?.south||0),p[2]].forEach((v,j)=>{const td=document.createElement('td');td.textContent=j===0?String(v):v.toFixed(3);tr.append(td);});return tr;}));
   }
-  function renderComparison(){
+  function renderComparison(method){
     const data=plan.comparison;if(!data)return;
-    $('comparisonMethod').replaceChildren(...['legacy',...data.ranking].map(id=>new Option(methodNames[id],id)));
-    $('comparisonMethod').value=data.winner||'legacy';
+    $('comparisonMethod').replaceChildren(...Object.keys(data.methods).filter(k=>data.methods[k].metrics).map(id=>new Option(methodNames[id],id)));
+    $('comparisonMethod').value=method||data.winner;
     const {horizontal_target_m:h,vertical_target_m:v,max_distance_m:radius}=data.settings;
     const percent=value=>value==null?'—':`${(value*100).toFixed(1)}%`;
     const cm=value=>value==null?'—':`${(value*100).toFixed(1)} cm`;
@@ -200,6 +239,10 @@
     if(!plan?.comparison)return;
     const entry=plan.comparison.methods[$('comparisonMethod').value];
     if(entry?.status==='complete'){
+      $('jointSelect').value=plan.flight+'/'+$('comparisonMethod').value;
+      $('jointActive').textContent=entry.reason?'Rejected · '+entry.reason:'Showing '+flightNames[plan.flight]+' · '+entry.count+' GCPs';
+      plan.rejected=!!entry.reason;
+      plan.state.numGcps=entry.count;
       const points=entry.indices.map(i=>plan.points[i]);
       const values=entry.indices.map(i=>plan.comparison.cells[i].weighted_gdop);
       plan.gcps={points,values,meanGdop:values.reduce((a,b)=>a+b,0)/values.length,
