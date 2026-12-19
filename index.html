@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Flight & GCP Planner</title><link rel="stylesheet" href="planner.css?v=polish-v3">
-  <script defer src="sites.js?v=polish-v3"></script><script defer src="assets/surfaces/spring-run-recovery.js?v=polish-v3"></script><script defer src="optimizer.js?v=polish-v3"></script><script defer src="capture-planning.js?v=polish-v3"></script><script defer src="app-model.js?v=polish-v3"></script><script defer src="gcp-network.js?v=polish-v3"></script><script defer src="python-planner.js?v=polish-v3"></script><script defer src="gdop-heatmap.js?v=polish-v3"></script><script defer src="mesh-surface.js?v=polish-v3"></script><script defer src="terrain-view.js?v=polish-v3"></script><script defer src="orbit-recorder.js?v=polish-v3"></script><script defer src="search-playback.js?v=polish-v3"></script><script defer src="planner-ui.js?v=polish-v3"></script>
+  <title>Flight & GCP Planner</title><link rel="stylesheet" href="planner.css?v=efficiency-v4">
+  <script defer src="sites.js?v=efficiency-v4"></script><script defer src="assets/surfaces/spring-run-recovery.js?v=efficiency-v4"></script><script defer src="optimizer.js?v=efficiency-v4"></script><script defer src="capture-planning.js?v=efficiency-v4"></script><script defer src="app-model.js?v=efficiency-v4"></script><script defer src="gcp-network.js?v=efficiency-v4"></script><script defer src="python-planner.js?v=efficiency-v4"></script><script defer src="gdop-heatmap.js?v=efficiency-v4"></script><script defer src="mesh-surface.js?v=efficiency-v4"></script><script defer src="terrain-view.js?v=efficiency-v4"></script><script defer src="orbit-recorder.js?v=efficiency-v4"></script><script defer src="search-playback.js?v=efficiency-v4"></script><script defer src="planner-ui.js?v=efficiency-v4"></script>
 </head>
 <body>
   <header class="app-header">
@@ -40,8 +40,25 @@
             <div class="field-pair"><div><label for="minClearance">Clearance <span>m</span></label><input id="minClearance" type="number" value="15" min="1" max="200" required></div><div><label for="maxSpeed">Max. speed <span>m/s</span></label><input id="maxSpeed" type="number" value="5" min="0.3" max="16" step="0.1" required></div></div>
             <label for="requiredPercent">Minimum ground samples at target <span>%</span></label>
             <input id="requiredPercent" type="number" value="0" min="0" max="100" step="any" required>
-            <p class="hint">Zero maximizes accuracy coverage first. Enter a positive minimum to prioritize your selected objective among plans meeting it.</p>
-            <label for="priority">Optimize for</label><select id="priority"><option value="distance">Shortest flight distance</option><option value="observability">Improve observable terrain</option><option value="gcp_count">Fewest GCPs, then distance</option><option value="time" selected>Shortest estimated flight time</option><option value="height">Lowest flight height</option></select>
+            <p class="hint">Set an absolute coverage requirement, or leave at zero for no minimum.</p>
+            <label for="priority">Optimize for</label>
+            <select id="priority">
+              <option value="balanced" selected>Balanced efficiency</option>
+              <option value="accuracy">Maximum accuracy · weighted area</option>
+              <option value="time">Minimum flight time</option>
+              <option value="flight_efficiency">Maximum flight efficiency</option>
+              <option value="mission_efficiency">Maximum mission efficiency</option>
+              <option value="distance">Distance after coverage</option>
+              <option value="observability">Observable terrain</option>
+              <option value="gcp_count">GCP count after coverage</option>
+              <option value="height">Flight height after coverage</option>
+            </select>
+            <label for="retentionPercent">Balanced coverage retention <span>% of best</span></label>
+            <input id="retentionPercent" type="number" value="99" min="0" max="100" step="any" required>
+            <p class="hint">Balanced mode maximizes quality per flight minute among plans retaining this share of the best achievable target coverage.</p>
+            <div class="field-pair"><div><label for="setupMinutes">Setup per GCP <span>min</span></label><input type="number" id="setupMinutes" value="2" min="0" step="any" required></div>
+            <div><label for="walkingMinutes">Total walking <span>min</span></label><input type="number" id="walkingMinutes" value="0" min="0" step="any" required></div></div>
+            <p class="hint">Mission estimates add these field times to the flight. Enter your own estimates. Walking time is fixed across plans.</p>
             <div class="field-pair"><div><label for="turnRadius">Corner rounding <span>m</span></label><input id="turnRadius" type="number" value="5" min="0" max="50" step="1" required></div><div><label for="searchBudget">Route checks per height</label><input id="searchBudget" type="number" value="120" min="20" max="2000" step="20" required></div></div>
             <p class="hint">Midpoint tours and rounded turns are accepted when coverage passes. More route checks allow a longer search.</p>
             <h3>Supplemental flight</h3>
@@ -98,12 +115,17 @@
         <section id="jointPanel" class="result-details" hidden>
           <h3>36 flight and control pairs</h3>
           <p class="hint" id="jointWinner"></p>
+          <h3>Quality per minute</h3>
+          <p class="hint" id="efficiencySummary" aria-live="polite"></p>
+          <svg id="efficiencyPlot" viewBox="0 0 360 233" aria-label="Flight time versus quality-weighted ground area"></svg>
+          <p class="hint">Select a point to inspect it. Green marks the best quality for the time spent. Larger dots mean more GCPs. Gold outlines the selected pair. Use the list for overlapping points.</p>
+          <p class="hint">Each sampled cell contributes its area discounted by predicted horizontal and vertical uncertainty. Unknown ground contributes zero. Weighted m² are a planning score.</p>
           <label for="jointSelect">Inspect a pairing</label><select id="jointSelect"></select>
           <p class="hint" id="jointActive"></p>
           <details><summary>Compare GCP counts for this pairing</summary>
-          <div class="table-scroll"><table><thead><tr><th>GCPs</th><th>At target</th><th>Worst 5% (cm)</th><th>Status</th></tr></thead><tbody id="countRows"></tbody></table></div></details>
+          <div class="table-scroll"><table><thead><tr><th>GCPs</th><th>At target</th><th>Flight m²/min</th><th>Mission m²/min</th><th>Worst 5% (cm)</th><th>Status</th></tr></thead><tbody id="countRows"></tbody></table></div></details>
           <details><summary>Compare all 36 results</summary>
-          <div class="table-scroll"><table><thead><tr><th>Rank</th><th>Flight</th><th>Control</th><th>GCPs</th><th>Minutes</th><th>Photos</th><th>At target</th><th>Control coverage</th><th>Worst 5% (cm)</th><th>Status</th></tr></thead><tbody id="jointRows"></tbody></table></div></details>
+          <div class="table-scroll"><table><thead><tr><th>Rank</th><th>Flight</th><th>Control</th><th>GCPs</th><th>Minutes</th><th>Photos</th><th>At target</th><th>Control coverage</th><th>Flight m²/min</th><th>Mission m²/min</th><th>Worst 5% (cm)</th><th>Status</th></tr></thead><tbody id="jointRows"></tbody></table></div></details>
           <button id="jointSave" type="button" class="secondary">Download all 36 results (JSON)</button>
         </section>
         <section id="comparisonPanel" class="result-details" hidden>

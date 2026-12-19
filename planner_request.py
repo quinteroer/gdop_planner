@@ -50,7 +50,11 @@ def plan_request(payload, on_progress=None):
         comparison.setdefault('max_distance',max_distance or
                               math.hypot(state['width'],state['height'])/3)
     search = optimize_joint if payload.get("jointSearch") else optimize
-    joint_options = ({'required_fraction':payload.get('requiredPercent',0)/100}
+    joint_options = ({'required_fraction':payload.get('requiredPercent',0)/100,
+                      'setup_minutes':payload.get('setupMinutes',2),
+                      'walking_minutes':payload.get('walkingMinutes',0),
+                      'retention':payload.get('retentionPercent',99)/100,
+                      'sample_area_m2':payload.get('sampleArea')}
                      if search is optimize_joint else {})
     return search(points,**joint_options,width=state['width'],height=state['height'],
         ground=payload['ground'],altitudes=altitudes,gcp_count=counts,
@@ -64,7 +68,7 @@ def plan_request(payload, on_progress=None):
         exclusions=payload.get('exclusions',()),terrain_at=terrain_at if payload.get('checkTerrain') else None,
         turn_radius=payload.get('turnRadius',5),
         max_route_evaluations=payload.get('searchBudget',120),
-        objective=limits['priority'],on_progress=on_progress,
+        objective=limits.get('priority','balanced' if joint_options else 'distance'),on_progress=on_progress,
         oblique_pass=payload.get('obliquePass',False),
         oblique_tilt=payload.get('obliqueTilt',25.),
         oblique_distance_factor=payload.get('obliqueDistanceFactor',1.6),
